@@ -1,0 +1,269 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function userExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    function isNullableString(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function isNullableRegexString(val, maxLen, pattern) {
+      return val == null || (val is string && val.size() <= maxLen && val.matches(pattern));
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId',
+          'email',
+          'displayName',
+          'darkMode',
+          'soundEnabled',
+          'sortBy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 320
+        && data.displayName is string && data.displayName.size() <= 120
+        && (!('darkMode' in data) || data.darkMode is bool)
+        && (!('soundEnabled' in data) || data.soundEnabled is bool)
+        && (!('sortBy' in data) || data.sortBy in ['dueDate', 'priority'])
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTask(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'title',
+          'notes',
+          'repeat',
+          'isFocus',
+          'recurrenceSpawned',
+          'priority',
+          'category',
+          'status',
+          'subtasks',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'title',
+          'notes',
+          'dueDate',
+          'dueTime',
+          'reminderTime',
+          'repeat',
+          'isFocus',
+          'recurrenceSpawned',
+          'priority',
+          'category',
+          'status',
+          'subtasks',
+          'photoKey',
+          'photoMime',
+          'photoUrl',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
+        && data.notes is string && data.notes.size() <= 4000
+        && (!('dueDate' in data) || isNullableRegexString(data.dueDate, 10, '^\\d{4}-\\d{2}-\\d{2}$'))
+        && (!('dueTime' in data) || isNullableRegexString(data.dueTime, 5, '^\\d{2}:\\d{2}$'))
+        && (!('reminderTime' in data) || isNullableRegexString(data.reminderTime, 5, '^\\d{2}:\\d{2}$'))
+        && data.repeat in ['none', 'daily', 'weekly']
+        && data.isFocus is bool
+        && data.recurrenceSpawned is bool
+        && data.priority in ['High', 'Medium', 'Low']
+        && data.category in ['Work', 'School', 'Personal', 'Errand']
+        && data.status in ['todo', 'doing', 'done']
+        && data.subtasks is list
+        && data.subtasks.size() <= 50
+        && (
+          data.subtasks.size() == 0 ||
+          (
+            data.subtasks[0] is map &&
+            data.subtasks[0].keys().hasAll(['id', 'title', 'done']) &&
+            data.subtasks[0].keys().hasOnly(['id', 'title', 'done']) &&
+            data.subtasks[0].id is string && data.subtasks[0].id.size() >= 1 && data.subtasks[0].id.size() <= 128 &&
+            data.subtasks[0].title is string && data.subtasks[0].title.size() >= 1 && data.subtasks[0].title.size() <= 300 &&
+            data.subtasks[0].done is bool
+          )
+        )
+        && (!('photoKey' in data) || isNullableString(data.photoKey, 180))
+        && (!('photoMime' in data) || isNullableString(data.photoMime, 100))
+        && (!('photoUrl' in data) || isNullableString(data.photoUrl, 512))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReminderState(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'reminderKey',
+          'taskId',
+          'action',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'reminderKey',
+          'taskId',
+          'action',
+          'snoozedUntilMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.reminderKey is string && data.reminderKey.size() >= 1 && data.reminderKey.size() <= 200
+        && isValidId(data.taskId)
+        && data.action in ['active', 'dismissed', 'snoozed']
+        && (
+          (data.action == 'snoozed' && ('snoozedUntilMs' in data) && data.snoozedUntilMs is int && data.snoozedUntilMs > 0) ||
+          (data.action != 'snoozed' && (!('snoozedUntilMs' in data) || data.snoozedUntilMs == null))
+        )
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['darkMode', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['soundEnabled', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['sortBy', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['darkMode', 'soundEnabled', 'sortBy', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'darkMode', 'soundEnabled', 'sortBy', 'updatedAt'])
+        );
+      allow delete: if false;
+
+      match /tasks/{taskId} {
+        allow get: if isOwner(userId) && isValidId(taskId) && userExists(userId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(taskId)
+          && isValidTask(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && userExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(taskId)
+          && isValidTask(incoming(), userId)
+          && userExists(userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'recurrenceSpawned', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['isFocus', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['subtasks', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['photoKey', 'photoMime', 'photoUrl', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title',
+              'notes',
+              'dueDate',
+              'dueTime',
+              'reminderTime',
+              'repeat',
+              'isFocus',
+              'recurrenceSpawned',
+              'priority',
+              'category',
+              'status',
+              'subtasks',
+              'photoKey',
+              'photoMime',
+              'photoUrl',
+              'updatedAt'
+            ])
+          );
+        allow delete: if isOwner(userId) && isValidId(taskId) && userExists(userId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /reminderStates/{reminderId} {
+        allow get: if isOwner(userId) && isValidId(reminderId) && userExists(userId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(reminderId)
+          && isValidReminderState(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && userExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(reminderId)
+          && isValidReminderState(incoming(), userId)
+          && userExists(userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().taskId == existing().taskId
+          && incoming().reminderKey == existing().reminderKey
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (
+              incoming().action == 'dismissed' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['action', 'snoozedUntilMs', 'updatedAt'])
+            ) ||
+            (
+              incoming().action == 'snoozed' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['action', 'snoozedUntilMs', 'updatedAt'])
+            ) ||
+            (
+              incoming().action == 'active' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['action', 'snoozedUntilMs', 'updatedAt'])
+            )
+          );
+        allow delete: if isOwner(userId) && isValidId(reminderId) && userExists(userId) && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

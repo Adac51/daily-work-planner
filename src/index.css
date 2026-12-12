@@ -1,0 +1,126 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  --dwp-accent: #EA5332;
+  --dwp-accent-hover: #D44626;
+  --dwp-accent-wash: #FDECE6;
+  --dwp-sidebar-bg: #FBF6F0;
+  --dwp-canvas-bg: #FEFDFC;
+}
+
+:root[data-palette='moonstone'] {
+  --dwp-accent: #5D6D7E;
+  --dwp-accent-hover: #4A5968;
+  --dwp-accent-wash: #EBF0F5;
+}
+
+:root[data-palette='tangerine'] {
+  --dwp-accent: #EA7A1E;
+  --dwp-accent-hover: #D16812;
+  --dwp-accent-wash: #FEF1E4;
+}
+
+:root[data-palette='kale'] {
+  --dwp-accent: #2E7D5B;
+  --dwp-accent-hover: #246448;
+  --dwp-accent-wash: #E6F4ED;
+}
+
+:root[data-palette='blueberry'] {
+  --dwp-accent: #2563EB;
+  --dwp-accent-hover: #1D4ED8;
+  --dwp-accent-wash: #EBF2FE;
+}
+
+:root[data-palette='lavender'] {
+  --dwp-accent: #7C3AED;
+  --dwp-accent-hover: #6D28D9;
+  --dwp-accent-wash: #F2ECFE;
+}
+
+:root[data-palette='raspberry'] {
+  --dwp-accent: #DB2777;
+  --dwp-accent-hover: #BE185D;
+  --dwp-accent-wash: #FCEBF3;
+}
+
+:root.dark {
+  --dwp-sidebar-bg: #181818;
+  --dwp-canvas-bg: #1E1E1E;
+  --dwp-accent-wash: rgba(234, 83, 50, 0.18);
+}
+
+:root.dark[data-palette='moonstone'] {
+  --dwp-accent-wash: rgba(93, 109, 126, 0.24);
+}
+:root.dark[data-palette='tangerine'] {
+  --dwp-accent-wash: rgba(234, 122, 30, 0.22);
+}
+:root.dark[data-palette='kale'] {
+  --dwp-accent-wash: rgba(46, 125, 91, 0.22);
+}
+:root.dark[data-palette='blueberry'] {
+  --dwp-accent-wash: rgba(37, 99, 235, 0.22);
+}
+:root.dark[data-palette='lavender'] {
+  --dwp-accent-wash: rgba(124, 58, 237, 0.22);
+}
+:root.dark[data-palette='raspberry'] {
+  --dwp-accent-wash: rgba(219, 39, 119, 0.22);
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    background-color: var(--dwp-canvas-bg);
+    word-spacing: 0.03em;
+    overflow-x: clip;
+  }
+
+  button,
+  [role="button"],
+  a,
+  select,
+  input,
+  textarea {
+    font-family: inherit;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+.thin-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(107, 114, 128, 0.35) transparent;
+}
+
+.thin-scrollbar::-webkit-scrollbar {
+  width: 5px;
+}
+
+.thin-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.thin-scrollbar::-webkit-scrollbar-thumb {
+  background-color: rgba(107, 114, 128, 0.3);
+  border-radius: 9999px;
+}
+

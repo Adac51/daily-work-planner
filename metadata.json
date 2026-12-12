@@ -1,0 +1,8 @@
+{
+  "name": "Daily Work Planner",
+  "description": "A clean, mobile-friendly daily task planner with subtasks, board view, overdue alerts, and photo attachments powered by Netlify Database and Netlify Blobs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

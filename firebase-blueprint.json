@@ -1,0 +1,209 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private planner profile owned by an authenticated user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 320
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "darkMode": {
+          "type": "boolean"
+        },
+        "soundEnabled": {
+          "type": "boolean"
+        },
+        "sortBy": {
+          "type": "string",
+          "enum": ["dueDate", "priority"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "PlannerTask": {
+      "title": "PlannerTask",
+      "description": "A user-owned task synced in real time across signed-in devices.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "dueDate": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "dueTime": {
+          "type": "string",
+          "maxLength": 5,
+          "pattern": "^\\d{2}:\\d{2}$"
+        },
+        "reminderTime": {
+          "type": "string",
+          "maxLength": 5,
+          "pattern": "^\\d{2}:\\d{2}$"
+        },
+        "repeat": {
+          "type": "string",
+          "enum": ["none", "daily", "weekly"]
+        },
+        "isFocus": {
+          "type": "boolean"
+        },
+        "recurrenceSpawned": {
+          "type": "boolean"
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["High", "Medium", "Low"]
+        },
+        "category": {
+          "type": "string",
+          "enum": ["Work", "School", "Personal", "Errand"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["todo", "doing", "done"]
+        },
+        "subtasks": {
+          "type": "array",
+          "description": "Bounded list of up to 50 checklist steps."
+        },
+        "photoKey": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "photoMime": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "notes",
+        "repeat",
+        "isFocus",
+        "recurrenceSpawned",
+        "priority",
+        "category",
+        "status",
+        "subtasks",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ReminderState": {
+      "title": "ReminderState",
+      "description": "Shared reminder dismiss and snooze state synchronized across a user's devices.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "reminderKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "taskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "action": {
+          "type": "string",
+          "enum": ["active", "dismissed", "snoozed"]
+        },
+        "snoozedUntilMs": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "reminderKey",
+        "taskId",
+        "action",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Private profile document isolating each authenticated user's planner root."
+    },
+    "/users/{userId}/tasks/{taskId}": {
+      "schema": {
+        "$ref": "#/entities/PlannerTask"
+      },
+      "description": "Per-user task documents watched via onSnapshot for instant multi-device sync."
+    },
+    "/users/{userId}/reminderStates/{reminderId}": {
+      "schema": {
+        "$ref": "#/entities/ReminderState"
+      },
+      "description": "Shared reminder alarm dismiss and snooze states synchronized across all signed-in devices."
+    }
+  }
+}
