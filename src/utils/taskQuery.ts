@@ -10,6 +10,7 @@ const VALID_VIEWS = new Set<PlannerView>([
   'all',
   'board',
   'calendar',
+  'completed',
 ]);
 const VALID_CATEGORIES = new Set<Category>([
   'Inbox',

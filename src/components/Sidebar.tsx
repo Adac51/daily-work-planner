@@ -4,6 +4,7 @@ import {
   CalendarDays,
   CalendarRange,
   Check,
+  CheckCircle2,
   Columns3,
   Hash,
   HelpCircle,
@@ -319,6 +320,27 @@ export function Sidebar({
             <span className="flex items-center gap-2.5">
               <CalendarDays className="h-4 w-4 text-[#6B7280] dark:text-[#999999]" />
               <span>Calendar</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="sidebar-nav-completed"
+            onClick={() => {
+              onSelectView('completed', 'All');
+              if (isMobileDrawer) onCloseMobile();
+            }}
+            className={itemClass(activeView === 'completed' && !searchOpen)}
+          >
+            <span className="flex items-center gap-2.5">
+              <CheckCircle2
+                className={`h-4 w-4 ${
+                  activeView === 'completed' && !searchOpen
+                    ? 'text-[var(--dwp-accent)]'
+                    : 'text-[#16A34A]'
+                }`}
+              />
+              <span>Completed</span>
             </span>
           </button>
         </div>

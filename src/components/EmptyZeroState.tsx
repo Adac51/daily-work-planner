@@ -3,7 +3,7 @@ import { Plus } from 'lucide-react';
 interface EmptyZeroStateProps {
   title: string;
   subtitle: string;
-  onAddTask: () => void;
+  onAddTask?: () => void;
 }
 
 export function EmptyZeroState({ title, subtitle, onAddTask }: EmptyZeroStateProps) {
@@ -45,14 +45,16 @@ export function EmptyZeroState({ title, subtitle, onAddTask }: EmptyZeroStatePro
       <h3 className="text-base font-semibold text-[#1F1F1F] dark:text-white">{title}</h3>
       <p className="mt-1 max-w-sm text-sm text-[#6B7280] dark:text-[#999999]">{subtitle}</p>
 
-      <button
-        type="button"
-        onClick={onAddTask}
-        className="mt-5 inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-[var(--dwp-accent)] px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-[var(--dwp-accent-hover)]"
-      >
-        <Plus className="h-4 w-4" />
-        <span>Add task</span>
-      </button>
+      {onAddTask && (
+        <button
+          type="button"
+          onClick={onAddTask}
+          className="mt-5 inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-[var(--dwp-accent)] px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-[var(--dwp-accent-hover)]"
+        >
+          <Plus className="h-4 w-4" />
+          <span>Add task</span>
+        </button>
+      )}
     </div>
   );
 }

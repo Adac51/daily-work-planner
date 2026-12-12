@@ -12,6 +12,7 @@ import {
   Menu,
   PanelLeftOpen,
   Plus,
+  RotateCcw,
   Search,
   SlidersHorizontal,
   Star,
@@ -56,7 +57,14 @@ import { TaskRow } from './components/TaskRow';
 import { UpcomingView } from './components/UpcomingView';
 import { firebaseAuth } from './lib/firebase';
 import type { AuthUser } from './types/auth';
-import type { Category, PlannerView, SidebarCounts, Task, TaskInput } from './types/task';
+import type {
+  Category,
+  DisplayLayout,
+  PlannerView,
+  SidebarCounts,
+  Task,
+  TaskInput,
+} from './types/task';
 import { formatTime12Label } from './utils/dateTimeInput';
 import { mergeSharedReminderStates, selectVisibleInAppReminders } from './utils/reminderSync';
 import {
@@ -67,7 +75,9 @@ import {
 import {
   DEFAULT_USER_SETTINGS,
   formatDatabaseWriteError,
+  getViewLayoutKey,
   resolveEffectiveDarkMode,
+  resolveViewLayout,
   type UserSettings,
 } from './utils/syncErrors';
 import { ALL_TASKS_PAGE_SIZE, getMonthQueryRange } from './utils/taskQuery';
@@ -104,6 +114,8 @@ const EMPTY_ALL_PAGE: PaginatedTasksResponse = {
 const INITIAL_COUNTS: SidebarCounts = {
   inboxCount: 0,
   todayCount: 0,
+  todayDoneCount: 0,
+  todayTotalCount: 0,
   overdueCount: 0,
   upcomingCount: 0,
   projectCounts: {
@@ -122,6 +134,14 @@ interface UiThemeHint {
   themeMode?: UserSettings['themeMode'];
   themePalette?: UserSettings['themePalette'];
   signedIn?: boolean;
+}
+
+interface UndoCompleteToast {
+  id: number;
+  task: Task;
+  previousStatus: Task['status'];
+  spawnedRecurringTaskId: string | null;
+  message: string;
 }
 
 function readUiThemeHint(): UiThemeHint | null {
@@ -148,6 +168,8 @@ function areCountsEqual(a: SidebarCounts, b: SidebarCounts): boolean {
   if (
     a.inboxCount !== b.inboxCount ||
     a.todayCount !== b.todayCount ||
+    (a.todayDoneCount ?? 0) !== (b.todayDoneCount ?? 0) ||
+    (a.todayTotalCount ?? 0) !== (b.todayTotalCount ?? 0) ||
     a.overdueCount !== b.overdueCount ||
     a.upcomingCount !== b.upcomingCount
   ) {
@@ -168,7 +190,39 @@ function adjustSidebarCountsForTask(
   delta: 1 | -1,
   todayStr: string
 ): SidebarCounts {
-  if (task.status === 'done') return counts;
+  const next: SidebarCounts = {
+    ...counts,
+    projectCounts: { ...counts.projectCounts },
+  };
+  if (task.dueDate === todayStr) {
+    next.todayTotalCount = Math.max(0, (next.todayTotalCount ?? 0) + delta);
+    if (task.status === 'done') {
+      next.todayDoneCount = Math.max(0, (next.todayDoneCount ?? 0) + delta);
+    }
+  }
+  if (task.status === 'done') return next;
+  next.inboxCount = Math.max(0, next.inboxCount + delta);
+  next.projectCounts[task.category] = Math.max(
+    0,
+    (next.projectCounts[task.category] ?? 0) + delta
+  );
+  if (task.dueDate === todayStr) {
+    next.todayCount = Math.max(0, next.todayCount + delta);
+  } else if (task.dueDate && task.dueDate < todayStr) {
+    next.overdueCount = Math.max(0, next.overdueCount + delta);
+  } else if (task.dueDate && task.dueDate > todayStr) {
+    next.upcomingCount = Math.max(0, next.upcomingCount + delta);
+  }
+  return next;
+}
+
+function adjustSidebarCountsOnToggleDone(
+  counts: SidebarCounts,
+  task: Task,
+  nextStatus: Task['status'],
+  todayStr: string
+): SidebarCounts {
+  const delta: 1 | -1 = nextStatus === 'done' ? -1 : 1;
   const next: SidebarCounts = {
     ...counts,
     projectCounts: { ...counts.projectCounts },
@@ -180,6 +234,10 @@ function adjustSidebarCountsForTask(
   );
   if (task.dueDate === todayStr) {
     next.todayCount = Math.max(0, next.todayCount + delta);
+    next.todayDoneCount = Math.max(
+      0,
+      (next.todayDoneCount ?? 0) + (nextStatus === 'done' ? 1 : -1)
+    );
   } else if (task.dueDate && task.dueDate < todayStr) {
     next.overdueCount = Math.max(0, next.overdueCount + delta);
   } else if (task.dueDate && task.dueDate > todayStr) {
@@ -210,11 +268,16 @@ function buildViewCacheKey(
   view: PlannerView,
   filters: FilterOptions,
   year: number,
-  month: number
+  month: number,
+  effectiveDoneFilter: FilterOptions['doneFilter'],
+  layoutLimit = ALL_TASKS_PAGE_SIZE
 ): string {
   if (view === 'calendar') return `calendar:${year}-${month}`;
+  if (view === 'completed') {
+    return `completed:${filters.category}:${filters.priority}`;
+  }
   if (view === 'all' || view === 'inbox') {
-    return `${view}:${filters.category}:${filters.priority}:${filters.doneFilter}:${filters.sortBy}:${filters.search.trim()}`;
+    return `${view}:${filters.category}:${filters.priority}:${effectiveDoneFilter}:${filters.sortBy}:${filters.search.trim()}:${layoutLimit}`;
   }
   return `${view}:${filters.sortBy}`;
 }
@@ -223,7 +286,9 @@ function parseCacheKeyView(key: string): { view: PlannerView; category: 'All' | 
   const parts = key.split(':');
   const view = (parts[0] as PlannerView) || 'today';
   const category =
-    view === 'all' || view === 'inbox' ? ((parts[1] as 'All' | Category) || 'All') : 'All';
+    view === 'all' || view === 'inbox' || view === 'completed'
+      ? ((parts[1] as 'All' | Category) || 'All')
+      : 'All';
   return { view, category };
 }
 
@@ -265,6 +330,7 @@ export function App() {
     message: string;
     taskId: string;
   } | null>(null);
+  const [undoToast, setUndoToast] = useState<UndoCompleteToast | null>(null);
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editingTask, setEditingTask] = useState<Task | null>(null);
@@ -281,6 +347,7 @@ export function App() {
   const activeUserIdRef = useRef<string | null>(null);
   const userRef = useRef<AuthUser | null>(null);
   const filtersRef = useRef<FilterOptions>(filters);
+  const settingsRef = useRef<UserSettings>(settings);
   const searchOpenRef = useRef<boolean>(searchOpen);
   const settingsOpenRef = useRef<boolean>(settingsOpen);
   const calendarMonthRef = useRef({ year: calendarYear, month: calendarMonth });
@@ -290,6 +357,31 @@ export function App() {
   const pendingMutationsRef = useRef(0);
   const quickAddQueueRef = useRef<Promise<void>>(Promise.resolve());
   const optimisticSeqRef = useRef(0);
+  const undoTimerRef = useRef<number | null>(null);
+  const undoSeqRef = useRef(0);
+
+  const clearUndoTimer = useCallback(() => {
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+  }, []);
+
+  const showUndoToast = useCallback(
+    (toast: UndoCompleteToast) => {
+      clearUndoTimer();
+      setUndoToast(toast);
+      undoTimerRef.current = window.setTimeout(() => {
+        setUndoToast((prev) => (prev?.id === toast.id ? null : prev));
+        undoTimerRef.current = null;
+      }, 6500);
+    },
+    [clearUndoTimer]
+  );
+
+  useEffect(() => {
+    return () => clearUndoTimer();
+  }, [clearUndoTimer]);
 
   useEffect(() => {
     userRef.current = user;
@@ -298,6 +390,10 @@ export function App() {
   useEffect(() => {
     filtersRef.current = filters;
   }, [filters]);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
 
   useEffect(() => {
     searchOpenRef.current = searchOpen;
@@ -381,11 +477,29 @@ export function App() {
         category: opts?.categoryOverride ?? activeFilters.category,
         search: opts?.searchOverride ?? activeFilters.search,
       };
+      const effectiveDoneFilter: FilterOptions['doneFilter'] =
+        effectiveView === 'completed'
+          ? 'done'
+          : isSearching
+            ? effectiveFilters.doneFilter
+            : 'not_done';
+      const resolvedLayout = isSearching
+        ? 'list'
+        : resolveViewLayout(
+            settingsRef.current.preferences,
+            effectiveView,
+            effectiveFilters.category
+          );
+      const effectiveLimit =
+        effectiveView === 'all' && resolvedLayout !== 'list' ? 100 : ALL_TASKS_PAGE_SIZE;
+
       const cacheKey = buildViewCacheKey(
         effectiveView,
         effectiveFilters,
         calendarMonthRef.current.year,
-        calendarMonthRef.current.month
+        calendarMonthRef.current.month,
+        effectiveDoneFilter,
+        effectiveLimit
       );
       const cached = !isAppend ? viewCacheRef.current[cacheKey] : undefined;
 
@@ -411,11 +525,11 @@ export function App() {
         const res = await fetchTasks({
           view: effectiveView,
           page: pageNum,
-          limit: ALL_TASKS_PAGE_SIZE,
+          limit: effectiveLimit,
           sortBy: effectiveFilters.sortBy,
           category: effectiveFilters.category,
           priority: effectiveFilters.priority,
-          doneFilter: effectiveFilters.doneFilter,
+          doneFilter: effectiveDoneFilter,
           search: effectiveFilters.search,
           startDate: monthRange?.startDate,
           endDate: monthRange?.endDate,
@@ -463,7 +577,7 @@ export function App() {
     [applyApiCounts]
   );
 
-  // Firebase Auth listener subscribed ONCE -> Exchange for Netlify Database session -> Load settings FIRST -> Load Today
+  // Firebase Auth listener subscribed ONCE -> Exchange for Netlify Database session -> Load settings FIRST -> Load Inbox
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(firebaseAuth, async (fbUser) => {
       if (!fbUser) {
@@ -471,6 +585,8 @@ export function App() {
         activeUserIdRef.current = null;
         viewCacheRef.current = {};
         clearSessionToken();
+        clearUndoTimer();
+        setUndoToast(null);
         setUser(null);
         setTasks([]);
         setAllPageMeta(EMPTY_ALL_PAGE);
@@ -498,6 +614,7 @@ export function App() {
         );
 
         const loadedSettings = await fetchSettings();
+        settingsRef.current = loadedSettings;
         setSettings(loadedSettings);
         setFilters((prev) => ({ ...prev, sortBy: loadedSettings.sortBy }));
         setSettingsReady(true);
@@ -530,7 +647,7 @@ export function App() {
     });
 
     return () => unsubscribe();
-  }, [loadTasksForView]);
+  }, [loadTasksForView, clearUndoTimer]);
 
   // 3-second polling sync when tab is visible/active + immediate re-sync on focus/reconnect
   useEffect(() => {
@@ -600,7 +717,12 @@ export function App() {
     return () => window.clearInterval(id);
   }, []);
 
-  // Re-fetch when view, sort, filters, or debounced search change
+  const activeLayout: DisplayLayout = useMemo(() => {
+    if (searchOpen) return 'list';
+    return resolveViewLayout(settings.preferences, filters.view, filters.category);
+  }, [searchOpen, settings.preferences, filters.view, filters.category]);
+
+  // Re-fetch when view, layout, sort, filters, or debounced search change
   useEffect(() => {
     if (!user || !settingsReady) return;
     if (searchOpen) {
@@ -630,6 +752,7 @@ export function App() {
     settingsReady,
     searchOpen,
     filters.view,
+    activeLayout,
     filters.sortBy,
     filters.category,
     filters.priority,
@@ -680,29 +803,37 @@ export function App() {
 
   // Derived view lists
   const visibleTasks = useMemo(() => {
-    const effectiveDoneFilter =
-      !settings.preferences.showCompletedInLists &&
-      filters.doneFilter === 'all' &&
-      filters.view !== 'board' &&
-      !(filters.view === 'all' && filters.category === 'All') &&
-      !searchOpen
-        ? 'not_done'
-        : filters.doneFilter;
-
     if (searchOpen) {
       const matching = tasks.filter((t) =>
-        matchesFilters(t, { ...filters, view: 'all', doneFilter: effectiveDoneFilter })
+        matchesFilters(t, { ...filters, view: 'all', doneFilter: filters.doneFilter })
       );
       return sortTasks(matching, filters.sortBy, 'all', now);
     }
+    if (filters.view === 'completed') {
+      const matching = tasks.filter((t) =>
+        matchesFilters(t, { ...filters, view: 'completed', doneFilter: 'done' })
+      );
+      return sortTasks(matching, filters.sortBy, 'completed', now);
+    }
     return filterAndSortTasks(
       tasks,
-      { ...filters, doneFilter: effectiveDoneFilter },
+      { ...filters, doneFilter: 'not_done' },
       now
     );
-  }, [tasks, filters, searchOpen, now, settings.preferences.showCompletedInLists]);
+  }, [tasks, filters, searchOpen, now]);
 
-  const todayProgress = useMemo(() => getTodayProgress(tasks, now), [tasks, now]);
+  const todayProgress = useMemo(() => {
+    if (
+      typeof sidebarCounts.todayDoneCount === 'number' &&
+      typeof sidebarCounts.todayTotalCount === 'number'
+    ) {
+      const totalCount = sidebarCounts.todayTotalCount;
+      const doneCount = Math.min(totalCount, sidebarCounts.todayDoneCount);
+      const percent = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
+      return { doneCount, totalCount, percent };
+    }
+    return getTodayProgress(tasks, now);
+  }, [sidebarCounts.todayDoneCount, sidebarCounts.todayTotalCount, tasks, now]);
   const inboxSections = useMemo(() => {
     if (filters.view !== 'inbox' || searchOpen) {
       return null;
@@ -754,16 +885,22 @@ export function App() {
   };
 
   const handleSaveSettings = async (next: UserSettings) => {
-    const saved = await saveSettings({
-      themeMode: next.themeMode,
-      themePalette: next.themePalette,
-      darkMode: next.darkMode,
-      soundEnabled: next.soundEnabled,
-      sortBy: next.sortBy,
-      preferences: next.preferences,
-    });
-    setSettings(saved);
-    setFilters((prev) => ({ ...prev, sortBy: saved.sortBy }));
+    pendingMutationsRef.current += 1;
+    try {
+      const saved = await saveSettings({
+        themeMode: next.themeMode,
+        themePalette: next.themePalette,
+        darkMode: next.darkMode,
+        soundEnabled: next.soundEnabled,
+        sortBy: next.sortBy,
+        preferences: next.preferences,
+      });
+      settingsRef.current = saved;
+      setSettings(saved);
+      setFilters((prev) => ({ ...prev, sortBy: saved.sortBy }));
+    } finally {
+      pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1);
+    }
   };
 
   const handleDownloadBackup = async () => {
@@ -800,7 +937,10 @@ export function App() {
       const entry = viewCacheRef.current[key];
       if (!entry) continue;
       const { view, category } = parseCacheKeyView(key);
+      const statusMatches =
+        view === 'completed' ? task.status === 'done' : task.status !== 'done';
       const belongs =
+        statusMatches &&
         matchesView(task, view, refNow) &&
         (category === 'All' || task.category === category);
       let nextTasks = entry.tasks;
@@ -898,10 +1038,26 @@ export function App() {
         const res = await updateTask(editingTaskId, input);
         applyApiCounts(res.counts);
         upsertTaskInCaches(res.task);
-        setTasks((prev) => mergeTaskIntoList(prev, res.task));
+        if (
+          !searchOpenRef.current &&
+          filtersRef.current.view !== 'completed' &&
+          res.task.status === 'done'
+        ) {
+          setTasks((prev) => prev.filter((t) => t.id !== res.task.id));
+        } else if (
+          !searchOpenRef.current &&
+          filtersRef.current.view === 'completed' &&
+          res.task.status !== 'done'
+        ) {
+          setTasks((prev) => prev.filter((t) => t.id !== res.task.id));
+        } else {
+          setTasks((prev) => mergeTaskIntoList(prev, res.task));
+        }
         if (res.createdRecurringTask) {
           upsertTaskInCaches(res.createdRecurringTask);
-          setTasks((prev) => mergeTaskIntoList(prev, res.createdRecurringTask!));
+          if (filtersRef.current.view !== 'completed') {
+            setTasks((prev) => mergeTaskIntoList(prev, res.createdRecurringTask!));
+          }
           setRecurringNotice({
             message: `Next recurring task scheduled: ${res.createdRecurringTask.title}`,
             taskId: res.createdRecurringTask.id,
@@ -927,42 +1083,166 @@ export function App() {
 
   const handleToggleDone = async (task: Task) => {
     unlockReminderAudio();
-    const nextStatus = task.status === 'done' ? 'todo' : 'done';
+    const previousStatus = task.status;
+    const nextStatus: Task['status'] = previousStatus === 'done' ? 'todo' : 'done';
+    const isCompleting = nextStatus === 'done';
     setErrorBanner(null);
+
     const optimisticUpdated: Task = {
       ...task,
       status: nextStatus,
+      ...(isCompleting ? {} : { recurrenceSpawned: false }),
       updatedAt: new Date().toISOString(),
     };
     const currentToday = getLocalDateString();
-    setTasks((prev) => mergeTaskIntoList(prev, optimisticUpdated));
+    const shouldStayVisibleInList =
+      searchOpenRef.current ||
+      (filtersRef.current.view === 'completed' && isCompleting) ||
+      (filtersRef.current.view !== 'completed' && !isCompleting);
+
+    if (shouldStayVisibleInList) {
+      setTasks((prev) => mergeTaskIntoList(prev, optimisticUpdated));
+    } else {
+      setTasks((prev) => prev.filter((t) => t.id !== task.id));
+    }
     upsertTaskInCaches(optimisticUpdated);
     setSidebarCounts((prev) =>
-      adjustSidebarCountsForTask(
-        prev,
-        nextStatus === 'done' ? task : optimisticUpdated,
-        nextStatus === 'done' ? -1 : 1,
-        currentToday
-      )
+      adjustSidebarCountsOnToggleDone(prev, task, nextStatus, currentToday)
     );
+
+    const toastId = ++undoSeqRef.current;
+    if (isCompleting) {
+      showUndoToast({
+        id: toastId,
+        task,
+        previousStatus,
+        spawnedRecurringTaskId: null,
+        message: `Completed "${task.title}"`,
+      });
+    } else {
+      clearUndoTimer();
+      setUndoToast(null);
+      setActionNotice(`Moved "${task.title}" back to active tasks.`);
+      window.setTimeout(() => {
+        setActionNotice((prev) =>
+          prev === `Moved "${task.title}" back to active tasks.` ? null : prev
+        );
+      }, 3000);
+    }
 
     pendingMutationsRef.current += 1;
     try {
-      const res = await updateTask(task.id, { status: nextStatus });
+      const res = await updateTask(
+        task.id,
+        isCompleting ? { status: 'done' } : { status: 'todo', recurrenceSpawned: false }
+      );
       applyApiCounts(res.counts);
       upsertTaskInCaches(res.task);
-      setTasks((prev) => mergeTaskIntoList(prev, res.task));
+
+      if (searchOpenRef.current) {
+        setTasks((prev) => mergeTaskIntoList(prev, res.task));
+      } else if (filtersRef.current.view === 'completed' && isCompleting) {
+        setTasks((prev) => mergeTaskIntoList(prev, res.task));
+      } else {
+        setTasks((prev) => prev.filter((t) => t.id !== task.id));
+      }
+
       if (res.createdRecurringTask) {
         upsertTaskInCaches(res.createdRecurringTask);
-        setTasks((prev) => mergeTaskIntoList(prev, res.createdRecurringTask!));
-        setRecurringNotice({
-          message: `Next occurrence created for ${res.createdRecurringTask.dueDate ?? 'next cycle'}`,
-          taskId: res.createdRecurringTask.id,
-        });
+        if (
+          filtersRef.current.view !== 'completed' &&
+          matchesView(res.createdRecurringTask, filtersRef.current.view) &&
+          (filtersRef.current.category === 'All' ||
+            res.createdRecurringTask.category === filtersRef.current.category)
+        ) {
+          setTasks((prev) => mergeTaskIntoList(prev, res.createdRecurringTask!));
+        }
+        setUndoToast((prev) =>
+          prev && prev.id === toastId
+            ? {
+                ...prev,
+                spawnedRecurringTaskId: res.createdRecurringTask!.id,
+                message: `Completed "${task.title}" · Next occurrence added`,
+              }
+            : prev
+        );
       }
     } catch (err) {
       upsertTaskInCaches(task);
       setTasks((prev) => mergeTaskIntoList(prev, task));
+      setSidebarCounts((prev) =>
+        adjustSidebarCountsOnToggleDone(prev, task, previousStatus, currentToday)
+      );
+      if (isCompleting) {
+        clearUndoTimer();
+        setUndoToast((prev) => (prev?.id === toastId ? null : prev));
+      }
+      setErrorBanner(formatDatabaseWriteError(err));
+    } finally {
+      pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1);
+      if (pendingMutationsRef.current === 0) {
+        void loadTasksForView(filtersRef.current.view, { silent: true });
+      }
+    }
+  };
+
+  const handleUndoComplete = async (toast: UndoCompleteToast) => {
+    clearUndoTimer();
+    setUndoToast(null);
+    setErrorBanner(null);
+
+    const restoredTask: Task = {
+      ...toast.task,
+      status: toast.previousStatus,
+      recurrenceSpawned: toast.spawnedRecurringTaskId
+        ? false
+        : toast.task.recurrenceSpawned,
+      updatedAt: new Date().toISOString(),
+    };
+    const currentToday = getLocalDateString();
+
+    upsertTaskInCaches(restoredTask);
+    if (toast.spawnedRecurringTaskId) {
+      purgeTaskFromCaches(toast.spawnedRecurringTaskId);
+    }
+
+    const activeViewNow = filtersRef.current.view;
+    const activeCatNow = filtersRef.current.category;
+    const belongsInCurrentView =
+      searchOpenRef.current ||
+      (activeViewNow !== 'completed' &&
+        matchesView(restoredTask, activeViewNow) &&
+        (activeCatNow === 'All' || restoredTask.category === activeCatNow));
+
+    setTasks((prev) => {
+      const withoutSpawned = toast.spawnedRecurringTaskId
+        ? prev.filter((t) => t.id !== toast.spawnedRecurringTaskId)
+        : prev;
+      return belongsInCurrentView
+        ? mergeTaskIntoList(withoutSpawned, restoredTask)
+        : withoutSpawned.filter((t) => t.id !== restoredTask.id);
+    });
+    setSidebarCounts((prev) =>
+      adjustSidebarCountsOnToggleDone(prev, toast.task, toast.previousStatus, currentToday)
+    );
+
+    pendingMutationsRef.current += 1;
+    try {
+      const res = await updateTask(toast.task.id, {
+        status: toast.previousStatus,
+        ...(toast.spawnedRecurringTaskId ? { recurrenceSpawned: false } : {}),
+      });
+      applyApiCounts(res.counts);
+      upsertTaskInCaches(res.task);
+      if (toast.spawnedRecurringTaskId) {
+        const delRes = await deleteTask(toast.spawnedRecurringTaskId);
+        applyApiCounts(delRes.counts);
+        purgeTaskFromCaches(toast.spawnedRecurringTaskId);
+      }
+      if (belongsInCurrentView) {
+        setTasks((prev) => mergeTaskIntoList(prev, res.task));
+      }
+    } catch (err) {
       setErrorBanner(formatDatabaseWriteError(err));
     } finally {
       pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1);
@@ -1154,6 +1434,8 @@ export function App() {
     await signOut();
     viewCacheRef.current = {};
     writeUiThemeHint({ themeMode: 'light', themePalette: 'daily', signedIn: false });
+    clearUndoTimer();
+    setUndoToast(null);
     setUser(null);
     setTasks([]);
     setAllPageMeta(EMPTY_ALL_PAGE);
@@ -1228,6 +1510,7 @@ export function App() {
     if (filters.view === 'upcoming') return { title: 'Upcoming', icon: CalendarRange };
     if (filters.view === 'board') return { title: 'Board', icon: Columns3 };
     if (filters.view === 'calendar') return { title: 'Calendar', icon: CalendarDays };
+    if (filters.view === 'completed') return { title: 'Completed', icon: CheckCircle2 };
     if (filters.view === 'inbox') return { title: 'Inbox', icon: Inbox };
     if (filters.category !== 'All') return { title: filters.category, icon: Hash };
     return { title: 'All Tasks', icon: Layers };
@@ -1236,36 +1519,22 @@ export function App() {
   const headerInfo = getPageHeaderInfo();
   const HeaderIcon = headerInfo.icon;
 
-  const layoutMode: 'list' | 'board' | 'calendar' =
-    filters.view === 'board' ? 'board' : filters.view === 'calendar' ? 'calendar' : 'list';
-
-  const isUnfiltered =
-    !searchOpen && filters.priority === 'All' && filters.doneFilter === 'all';
+  const isUnfiltered = !searchOpen && filters.priority === 'All';
 
   let displayedCount: number;
   if (isUnfiltered && filters.view === 'today' && filters.category === 'All') {
     displayedCount = sidebarCounts.todayCount;
-  } else if (
-    isUnfiltered &&
-    filters.view === 'inbox' &&
-    !settings.preferences.showCompletedInLists
-  ) {
+  } else if (isUnfiltered && filters.view === 'inbox' && filters.category === 'All') {
     displayedCount = sidebarCounts.inboxCount;
-  } else if (
-    isUnfiltered &&
-    filters.view === 'upcoming' &&
-    !settings.preferences.showCompletedInLists &&
-    filters.category === 'All'
-  ) {
+  } else if (isUnfiltered && filters.view === 'upcoming' && filters.category === 'All') {
     displayedCount = sidebarCounts.upcomingCount;
-  } else if (
-    isUnfiltered &&
-    filters.view === 'all' &&
-    filters.category !== 'All' &&
-    !settings.preferences.showCompletedInLists
-  ) {
+  } else if (isUnfiltered && filters.view === 'all' && filters.category !== 'All') {
     displayedCount = sidebarCounts.projectCounts[filters.category] ?? visibleTasks.length;
-  } else if ((filters.view === 'all' || filters.view === 'inbox') && !searchOpen) {
+  } else if (
+    (filters.view === 'all' || filters.view === 'completed') &&
+    !searchOpen &&
+    allPageMeta.hasMore
+  ) {
     displayedCount = allPageMeta.totalCount;
   } else {
     displayedCount = visibleTasks.length;
@@ -1353,14 +1622,63 @@ export function App() {
 
             <DisplayPopover
               open={displayOpen}
-              layoutMode={layoutMode}
+              layoutMode={activeLayout}
               sortBy={filters.sortBy}
               category={filters.category}
               priority={filters.priority}
               doneFilter={filters.doneFilter}
-              onChangeLayout={(view) => {
-                handleSelectView(view, filters.category);
+              showStatusFilter={searchOpen}
+              showLayoutSwitcher={!searchOpen && filters.view !== 'completed'}
+              onChangeLayout={(nextLayout) => {
                 setDisplayOpen(false);
+                if (filters.view === 'completed') return;
+                if (filters.view === 'board' || filters.view === 'calendar') {
+                  if (
+                    (filters.view === 'board' && nextLayout === 'board') ||
+                    (filters.view === 'calendar' && nextLayout === 'calendar')
+                  ) {
+                    return;
+                  }
+                  const targetView: PlannerView =
+                    nextLayout === 'board'
+                      ? 'board'
+                      : nextLayout === 'calendar'
+                        ? 'calendar'
+                        : 'all';
+                  const nextSettings: UserSettings = {
+                    ...settings,
+                    preferences: {
+                      ...settings.preferences,
+                      viewLayouts: {
+                        ...settings.preferences.viewLayouts,
+                        all: nextLayout,
+                      },
+                    },
+                  };
+                  settingsRef.current = nextSettings;
+                  setSettings(nextSettings);
+                  handleSelectView(targetView, filters.category);
+                  void handleSaveSettings(nextSettings).catch((err) =>
+                    setErrorBanner(formatDatabaseWriteError(err))
+                  );
+                  return;
+                }
+                const layoutKey = getViewLayoutKey(filters.view, filters.category);
+                const nextSettings: UserSettings = {
+                  ...settings,
+                  preferences: {
+                    ...settings.preferences,
+                    viewLayouts: {
+                      ...settings.preferences.viewLayouts,
+                      [layoutKey]: nextLayout,
+                    },
+                  },
+                };
+                settingsRef.current = nextSettings;
+                setSettings(nextSettings);
+                void handleSaveSettings(nextSettings).catch((err) =>
+                  setErrorBanner(formatDatabaseWriteError(err))
+                );
               }}
               onChangeSort={(sortBy) => {
                 setFilters((prev) => ({ ...prev, sortBy }));
@@ -1382,10 +1700,10 @@ export function App() {
           </div>
         </header>
 
-        {/* Centered Planner Column (700–800px for lists, wider 1120px for 3-col Board) */}
+        {/* Centered Planner Column (700–800px for lists, wider 960px for 2-col Board) */}
         <main
           className={`mx-auto w-full flex-1 px-4 pb-16 sm:px-8 ${
-            filters.view === 'board' && !searchOpen ? 'max-w-[1120px]' : 'max-w-[780px]'
+            activeLayout === 'board' && !searchOpen ? 'max-w-[960px]' : 'max-w-[780px]'
           }`}
         >
           <div className="mb-4 space-y-2">
@@ -1572,27 +1890,7 @@ export function App() {
                 />
               ))}
             </div>
-          ) : filters.view === 'upcoming' && !searchOpen ? (
-            <UpcomingView
-              tasks={visibleTasks}
-              now={now}
-              todayStr={todayStr}
-              activeReminderKeys={activeReminderKeySet}
-              smartDateParsing={settings.preferences.smartDateParsing}
-              autoReminderAtTime={settings.preferences.autoReminders === 'at_time'}
-              onQuickAddSave={handleQuickAddSave}
-              onToggleDone={handleToggleDone}
-              onToggleFocus={handleToggleFocus}
-              onOpenDetail={(task) => handleOpenTaskDetail(task, 'title')}
-              onOpenComment={(task) => handleOpenTaskDetail(task, 'notes')}
-              onGoToProject={handleGoToProject}
-              onQuickUpdate={handleQuickUpdateTask}
-              onDuplicate={handleDuplicate}
-              onCopyTask={handleCopyTask}
-              onDelete={handleDeleteTask}
-              onViewPhoto={(task) => setLightboxTask(task)}
-            />
-          ) : filters.view === 'board' && !searchOpen ? (
+          ) : activeLayout === 'board' && !searchOpen ? (
             <>
               <BoardView
                 tasks={visibleTasks}
@@ -1612,6 +1910,7 @@ export function App() {
               <div className="mt-4">
                 {inlineComposerOpen ? (
                   <QuickAddComposer
+                    defaultDate={filters.view === 'today' ? todayStr : null}
                     defaultCategory={filters.category === 'All' ? 'Inbox' : filters.category}
                     smartDateParsing={settings.preferences.smartDateParsing}
                     autoReminderAtTime={settings.preferences.autoReminders === 'at_time'}
@@ -1630,7 +1929,7 @@ export function App() {
                 )}
               </div>
             </>
-          ) : filters.view === 'calendar' && !searchOpen ? (
+          ) : activeLayout === 'calendar' && !searchOpen ? (
             <CalendarView
               tasks={visibleTasks}
               now={now}
@@ -1661,26 +1960,54 @@ export function App() {
               onDelete={handleDeleteTask}
               onViewPhoto={(task) => setLightboxTask(task)}
             />
+          ) : filters.view === 'upcoming' && !searchOpen ? (
+            <UpcomingView
+              tasks={visibleTasks}
+              now={now}
+              todayStr={todayStr}
+              activeReminderKeys={activeReminderKeySet}
+              smartDateParsing={settings.preferences.smartDateParsing}
+              autoReminderAtTime={settings.preferences.autoReminders === 'at_time'}
+              onQuickAddSave={handleQuickAddSave}
+              onToggleDone={handleToggleDone}
+              onToggleFocus={handleToggleFocus}
+              onOpenDetail={(task) => handleOpenTaskDetail(task, 'title')}
+              onOpenComment={(task) => handleOpenTaskDetail(task, 'notes')}
+              onGoToProject={handleGoToProject}
+              onQuickUpdate={handleQuickUpdateTask}
+              onDuplicate={handleDuplicate}
+              onCopyTask={handleCopyTask}
+              onDelete={handleDeleteTask}
+              onViewPhoto={(task) => setLightboxTask(task)}
+            />
           ) : (
-            /* List views: Inbox Overview / Today / All Tasks / Projects / Search */
+            /* List views: Inbox Overview / Today / All Tasks / Projects / Completed / Search */
             <div>
               {visibleTasks.length === 0 && !inlineComposerOpen ? (
                 <EmptyZeroState
                   title={
                     searchOpen
                       ? 'No matching tasks found'
-                      : filters.view === 'today'
-                        ? "You're all clear for today"
-                        : filters.view === 'inbox'
-                          ? 'Your Inbox is empty'
-                          : 'Your planner is clear'
+                      : filters.view === 'completed'
+                        ? 'No completed tasks yet'
+                        : filters.view === 'today'
+                          ? "You're all clear for today"
+                          : filters.view === 'inbox'
+                            ? 'Your Inbox is empty'
+                            : 'Your planner is clear'
                   }
                   subtitle={
                     searchOpen
                       ? 'Try another search term or clear your active filters.'
-                      : 'Enjoy the calm — or add your next priority whenever you are ready.'
+                      : filters.view === 'completed'
+                        ? 'Tasks you check off will appear here so your active lists stay focused.'
+                        : 'Enjoy the calm — or add your next priority whenever you are ready.'
                   }
-                  onAddTask={() => setInlineComposerOpen(true)}
+                  onAddTask={
+                    filters.view === 'completed'
+                      ? undefined
+                      : () => setInlineComposerOpen(true)
+                  }
                 />
               ) : (
                 <>
@@ -1957,52 +2284,55 @@ export function App() {
                 </>
               )}
 
-              {/* Inline Quick Add Composer */}
-              <div className="mt-3">
-                {inlineComposerOpen ? (
-                  <QuickAddComposer
-                    defaultDate={filters.view === 'today' ? todayStr : null}
-                    defaultCategory={filters.category === 'All' ? 'Inbox' : filters.category}
-                    smartDateParsing={settings.preferences.smartDateParsing}
-                    autoReminderAtTime={settings.preferences.autoReminders === 'at_time'}
-                    onSave={handleQuickAddSave}
-                    onCancel={() => setInlineComposerOpen(false)}
-                  />
-                ) : (
-                  visibleTasks.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setInlineComposerOpen(true)}
-                      data-testid="inline-add-task-button"
-                      className="group flex min-h-[38px] items-center gap-2 px-1 py-1.5 text-sm text-[#6B7280] hover:text-[var(--dwp-accent)] dark:text-[#999999] dark:hover:text-[var(--dwp-accent)]"
-                    >
-                      <Plus className="h-4 w-4 text-[var(--dwp-accent)]" />
-                      <span>Add task</span>
-                    </button>
-                  )
-                )}
-              </div>
-
-              {/* Pagination for All Tasks / Projects (20 at a time) */}
-              {(filters.view === 'all' || searchOpen) && allPageMeta.hasMore && (
-                <div className="mt-5 flex justify-center">
-                  <button
-                    type="button"
-                    disabled={loadingMore}
-                    onClick={() =>
-                      void loadTasksForView(searchOpen ? 'all' : filters.view, {
-                        page: allPageMeta.page + 1,
-                        append: true,
-                      })
-                    }
-                    className="min-h-[38px] rounded-lg border border-[#E6E1DA] bg-white px-4 text-xs font-semibold text-[#1F1F1F] hover:bg-[#FBF6F0] disabled:opacity-60 dark:border-[#343434] dark:bg-[#242424] dark:text-white"
-                  >
-                    {loadingMore
-                      ? 'Loading more...'
-                      : `Load more (${tasks.length} of ${allPageMeta.totalCount})`}
-                  </button>
+              {/* Inline Quick Add Composer (hidden in Completed view) */}
+              {filters.view !== 'completed' && (
+                <div className="mt-3">
+                  {inlineComposerOpen ? (
+                    <QuickAddComposer
+                      defaultDate={filters.view === 'today' ? todayStr : null}
+                      defaultCategory={filters.category === 'All' ? 'Inbox' : filters.category}
+                      smartDateParsing={settings.preferences.smartDateParsing}
+                      autoReminderAtTime={settings.preferences.autoReminders === 'at_time'}
+                      onSave={handleQuickAddSave}
+                      onCancel={() => setInlineComposerOpen(false)}
+                    />
+                  ) : (
+                    visibleTasks.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setInlineComposerOpen(true)}
+                        data-testid="inline-add-task-button"
+                        className="group flex min-h-[38px] items-center gap-2 px-1 py-1.5 text-sm text-[#6B7280] hover:text-[var(--dwp-accent)] dark:text-[#999999] dark:hover:text-[var(--dwp-accent)]"
+                      >
+                        <Plus className="h-4 w-4 text-[var(--dwp-accent)]" />
+                        <span>Add task</span>
+                      </button>
+                    )
+                  )}
                 </div>
               )}
+
+              {/* Pagination for All Tasks / Projects / Completed (20 at a time) */}
+              {(filters.view === 'all' || filters.view === 'completed' || searchOpen) &&
+                allPageMeta.hasMore && (
+                  <div className="mt-5 flex justify-center">
+                    <button
+                      type="button"
+                      disabled={loadingMore}
+                      onClick={() =>
+                        void loadTasksForView(searchOpen ? 'all' : filters.view, {
+                          page: allPageMeta.page + 1,
+                          append: true,
+                        })
+                      }
+                      className="min-h-[38px] rounded-lg border border-[#E6E1DA] bg-white px-4 text-xs font-semibold text-[#1F1F1F] hover:bg-[#FBF6F0] disabled:opacity-60 dark:border-[#343434] dark:bg-[#242424] dark:text-white"
+                    >
+                      {loadingMore
+                        ? 'Loading more...'
+                        : `Load more (${tasks.length} of ${allPageMeta.totalCount})`}
+                    </button>
+                  </div>
+                )}
             </div>
           )}
         </main>
@@ -2049,6 +2379,40 @@ export function App() {
       />
 
       <HelpModal open={helpOpen} onClose={() => setHelpOpen(false)} />
+
+      {/* Undo Complete Toast */}
+      {undoToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="undo-complete-toast"
+          className="fixed bottom-5 left-1/2 z-50 flex w-[calc(100%-2rem)] max-w-md -translate-x-1/2 items-center justify-between gap-3 rounded-xl border border-[#343434] bg-[#1F1F1F] px-4 py-2.5 text-xs font-medium text-white shadow-xl dark:border-[#3A3A3A] dark:bg-[#282828]"
+        >
+          <span className="truncate">{undoToast.message}</span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              data-testid="undo-complete-button"
+              onClick={() => void handleUndoComplete(undoToast)}
+              className="inline-flex min-h-[30px] items-center gap-1 rounded-md bg-white/15 px-2.5 py-1 text-xs font-semibold whitespace-nowrap text-[#FDBA74] transition-colors hover:bg-white/25"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Undo</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                clearUndoTimer();
+                setUndoToast(null);
+              }}
+              aria-label="Dismiss completed toast"
+              className="flex h-7 w-7 items-center justify-center rounded-md text-[#9CA3AF] hover:bg-white/10 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

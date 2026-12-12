@@ -159,6 +159,10 @@ export function matchesView(task: Task, view: PlannerView, now: Date = new Date(
     return true;
   }
 
+  if (view === 'completed') {
+    return task.status === 'done';
+  }
+
   // 'all', 'board', and 'calendar' expose all matching tasks
   return true;
 }
@@ -226,6 +230,15 @@ export function sortTasks(
   _now: Date = new Date()
 ): Task[] {
   return [...tasks].sort((a, b) => {
+    if (view === 'completed') {
+      const aUpdated = a.updatedAt || a.createdAt || '';
+      const bUpdated = b.updatedAt || b.createdAt || '';
+      if (aUpdated !== bUpdated) {
+        return bUpdated.localeCompare(aUpdated);
+      }
+      return (b.createdAt || '').localeCompare(a.createdAt || '');
+    }
+
     // Completed tasks always sit last across list views (Board already separates by column)
     if (view !== 'board') {
       const aDone = a.status === 'done';

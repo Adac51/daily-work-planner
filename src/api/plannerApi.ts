@@ -73,7 +73,7 @@ export async function fetchTasks(
   qs.set('view', params.view);
   qs.set('clientDate', getLocalDateString());
 
-  if (params.view === 'all' || params.view === 'inbox') {
+  if (params.view === 'all' || params.view === 'inbox' || params.view === 'completed') {
     qs.set('page', String(params.page ?? 1));
     qs.set('limit', String(params.limit ?? ALL_TASKS_PAGE_SIZE));
     if (params.exportBackup) qs.set('export', 'backup');

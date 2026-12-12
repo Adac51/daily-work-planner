@@ -255,3 +255,44 @@ test('buildMonthGrid and summarizeTasksByDate build calendar grid and dot counts
   assert.deepEqual(summary['2026-12-09'], { total: 2, done: 1, overdue: 0 });
   assert.deepEqual(summary['2026-12-08'], { total: 1, done: 0, overdue: 1 });
 });
+
+test('Completed view shows only completed tasks newest-first while active views exclude completed tasks when doneFilter is not_done', () => {
+  const tasks = [
+    makeTask({
+      id: 'active-inbox',
+      dueDate: null,
+      category: 'Inbox',
+      status: 'todo',
+      updatedAt: '2026-12-09T10:00:00.000Z',
+    }),
+    makeTask({
+      id: 'done-older',
+      dueDate: '2026-12-09',
+      category: 'Today' as never,
+      status: 'done',
+      updatedAt: '2026-12-09T09:00:00.000Z',
+    }),
+    makeTask({
+      id: 'done-newest',
+      dueDate: '2026-12-10',
+      category: 'Work',
+      status: 'done',
+      updatedAt: '2026-12-09T18:30:00.000Z',
+    }),
+  ];
+
+  const completedList = filterAndSortTasks(
+    tasks,
+    { ...DEFAULT_OPTIONS, view: 'completed', doneFilter: 'done' },
+    FIXED_NOW
+  );
+  assert.deepEqual(completedList.map((t) => t.id), ['done-newest', 'done-older']);
+
+  const activeInbox = filterAndSortTasks(
+    tasks,
+    { ...DEFAULT_OPTIONS, view: 'inbox', doneFilter: 'not_done' },
+    FIXED_NOW
+  );
+  assert.deepEqual(activeInbox.map((t) => t.id), ['active-inbox']);
+});
+

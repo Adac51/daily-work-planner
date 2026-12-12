@@ -21,7 +21,6 @@ interface BoardViewProps {
 const COLUMNS: Array<{ status: Task['status']; title: string; emptyHint: string }> = [
   { status: 'todo', title: 'To Do', emptyHint: 'No tasks waiting to start.' },
   { status: 'doing', title: 'Doing', emptyHint: 'Nothing in progress right now.' },
-  { status: 'done', title: 'Done', emptyHint: 'Completed tasks appear here.' },
 ];
 
 export function BoardView({
@@ -40,7 +39,7 @@ export function BoardView({
   onViewPhoto,
 }: BoardViewProps) {
   return (
-    <div className="grid grid-cols-1 gap-5 lg:grid-cols-3 lg:items-start">
+    <div className="grid grid-cols-1 gap-5 md:grid-cols-2 md:items-start">
       {COLUMNS.map((col) => {
         const columnTasks = tasks.filter((t) => t.status === col.status);
 

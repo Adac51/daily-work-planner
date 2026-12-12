@@ -562,32 +562,16 @@ export function SettingsModal({
                   </select>
                 </div>
 
-                <div className="flex items-center justify-between rounded-xl border border-[#EFECE6] p-3.5 dark:border-[#2C2C2C]">
+                <div className="flex items-center justify-between gap-4 rounded-xl border border-[#EFECE6] p-3.5 dark:border-[#2C2C2C]">
                   <div>
                     <p className="text-sm font-semibold text-[#1F1F1F] dark:text-white">
-                      Show completed tasks in lists
+                      Completed tasks archive
                     </p>
                     <p className="text-xs text-[#6B7280] dark:text-[#999999]">
-                      Keep completed tasks visible beneath active items in Today &amp; Inbox
+                      Checking off a task moves it immediately to More → Completed so active views
+                      stay uncluttered.
                     </p>
                   </div>
-                  <input
-                    type="checkbox"
-                    aria-label="Show completed tasks in lists"
-                    checked={draft.preferences.showCompletedInLists}
-                    onChange={(e) => {
-                      const next: UserSettings = {
-                        ...draft,
-                        preferences: {
-                          ...draft.preferences,
-                          showCompletedInLists: e.target.checked,
-                        },
-                      };
-                      setDraft(next);
-                      void commitPatch(next);
-                    }}
-                    className="h-4 w-4 accent-[var(--dwp-accent)]"
-                  />
                 </div>
               </div>
             )}

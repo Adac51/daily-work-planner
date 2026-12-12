@@ -126,12 +126,12 @@ export default async function handler(req: Request): Promise<Response> {
             SELECT id, title, notes, due_date, due_time, reminder_time, repeat_rule, is_focus, recurrence_spawned, priority, category, label, duration_minutes, status, subtasks, photo_key, photo_mime, photo_url, created_at, updated_at
             FROM tasks
             WHERE user_id = ${user.id}
+              AND status <> 'done'
               AND (
                 due_date = ${query.clientDate}
-                OR (due_date < ${query.clientDate} AND status <> 'done')
+                OR due_date < ${query.clientDate}
               )
             ORDER BY
-              CASE WHEN status = 'done' THEN 1 ELSE 0 END ASC,
               COALESCE(due_date, '9999-12-31') ASC,
               CASE WHEN due_time IS NULL THEN 1 ELSE 0 END ASC,
               COALESCE(due_time, '') ASC,
@@ -156,9 +156,9 @@ export default async function handler(req: Request): Promise<Response> {
             SELECT id, title, notes, due_date, due_time, reminder_time, repeat_rule, is_focus, recurrence_spawned, priority, category, label, duration_minutes, status, subtasks, photo_key, photo_mime, photo_url, created_at, updated_at
             FROM tasks
             WHERE user_id = ${user.id}
+              AND status <> 'done'
               AND due_date = ${query.clientDate}
             ORDER BY
-              CASE WHEN status = 'done' THEN 1 ELSE 0 END ASC,
               CASE WHEN due_time IS NULL THEN 1 ELSE 0 END ASC,
               COALESCE(due_time, '') ASC,
               created_at ASC
@@ -182,10 +182,10 @@ export default async function handler(req: Request): Promise<Response> {
             SELECT id, title, notes, due_date, due_time, reminder_time, repeat_rule, is_focus, recurrence_spawned, priority, category, label, duration_minutes, status, subtasks, photo_key, photo_mime, photo_url, created_at, updated_at
             FROM tasks
             WHERE user_id = ${user.id}
+              AND status <> 'done'
               AND due_date IS NOT NULL
               AND due_date > ${query.clientDate}
             ORDER BY
-              CASE WHEN status = 'done' THEN 1 ELSE 0 END ASC,
               due_date ASC,
               CASE WHEN due_time IS NULL THEN 1 ELSE 0 END ASC,
               COALESCE(due_time, '') ASC,
@@ -211,10 +211,10 @@ export default async function handler(req: Request): Promise<Response> {
                 SELECT id, title, notes, due_date, due_time, reminder_time, repeat_rule, is_focus, recurrence_spawned, priority, category, label, duration_minutes, status, subtasks, photo_key, photo_mime, photo_url, created_at, updated_at
                 FROM tasks
                 WHERE user_id = ${user.id}
+                  AND status <> 'done'
                   AND due_date >= ${query.startDate}
                   AND due_date <= ${query.endDate}
                 ORDER BY
-                  CASE WHEN status = 'done' THEN 1 ELSE 0 END ASC,
                   due_date ASC,
                   CASE WHEN due_time IS NULL THEN 1 ELSE 0 END ASC,
                   COALESCE(due_time, '') ASC,
@@ -224,9 +224,9 @@ export default async function handler(req: Request): Promise<Response> {
                 SELECT id, title, notes, due_date, due_time, reminder_time, repeat_rule, is_focus, recurrence_spawned, priority, category, label, duration_minutes, status, subtasks, photo_key, photo_mime, photo_url, created_at, updated_at
                 FROM tasks
                 WHERE user_id = ${user.id}
+                  AND status <> 'done'
                   AND due_date IS NOT NULL
                 ORDER BY
-                  CASE WHEN status = 'done' THEN 1 ELSE 0 END ASC,
                   due_date ASC,
                   CASE WHEN due_time IS NULL THEN 1 ELSE 0 END ASC,
                   COALESCE(due_time, '') ASC,
@@ -251,7 +251,8 @@ export default async function handler(req: Request): Promise<Response> {
             SELECT id, title, notes, due_date, due_time, reminder_time, repeat_rule, is_focus, recurrence_spawned, priority, category, label, duration_minutes, status, subtasks, photo_key, photo_mime, photo_url, created_at, updated_at
             FROM tasks
             WHERE user_id = ${user.id}
-            ORDER BY CASE status WHEN 'todo' THEN 0 WHEN 'doing' THEN 1 ELSE 2 END ASC,
+              AND status <> 'done'
+            ORDER BY CASE status WHEN 'todo' THEN 0 ELSE 1 END ASC,
                      CASE WHEN due_date IS NULL THEN 1 ELSE 0 END ASC,
                      COALESCE(due_date, '9999-12-31') ASC,
                      CASE WHEN due_time IS NULL THEN 1 ELSE 0 END ASC,
@@ -267,6 +268,42 @@ export default async function handler(req: Request): Promise<Response> {
           page: 1,
           pageSize: tasks.length,
           hasMore: false,
+          counts,
+        });
+      }
+
+      if (query.view === 'completed') {
+        const offset = (query.page - 1) * query.pageSize;
+        const [countRows, counts, rows] = await Promise.all([
+          sql`
+            SELECT COUNT(*)::int AS total
+            FROM tasks
+            WHERE user_id = ${user.id}
+              AND status = 'done'
+              AND (${query.category}::text IS NULL OR category = ${query.category})
+              AND (${query.priority}::text IS NULL OR priority = ${query.priority})
+          `,
+          countsPromise,
+          sql`
+            SELECT id, title, notes, due_date, due_time, reminder_time, repeat_rule, is_focus, recurrence_spawned, priority, category, label, duration_minutes, status, subtasks, photo_key, photo_mime, photo_url, created_at, updated_at
+            FROM tasks
+            WHERE user_id = ${user.id}
+              AND status = 'done'
+              AND (${query.category}::text IS NULL OR category = ${query.category})
+              AND (${query.priority}::text IS NULL OR priority = ${query.priority})
+            ORDER BY updated_at DESC, created_at DESC
+            LIMIT ${query.pageSize}
+            OFFSET ${offset}
+          `,
+        ]);
+        const totalCount = Number(countRows[0]?.total ?? 0);
+        const tasks = rows.map((row) => mapTaskRow(row as Record<string, unknown>));
+        return jsonResponse({
+          tasks,
+          totalCount,
+          page: query.page,
+          pageSize: query.pageSize,
+          hasMore: offset + tasks.length < totalCount,
           counts,
         });
       }
@@ -598,7 +635,10 @@ export default async function handler(req: Request): Promise<Response> {
         nextStatus === 'done' &&
         nextRepeat !== 'none' &&
         !existing.recurrenceSpawned;
-      const nextRecurrenceSpawned = existing.recurrenceSpawned || shouldSpawnNext;
+      const nextRecurrenceSpawned =
+        'recurrenceSpawned' in body && typeof body.recurrenceSpawned === 'boolean'
+          ? body.recurrenceSpawned
+          : existing.recurrenceSpawned || shouldSpawnNext;
 
       const updated = await sql`
         UPDATE tasks

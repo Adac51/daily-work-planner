@@ -934,6 +934,18 @@ async function startServer() {
               ? {
                   ...existing.preferences,
                   ...(body.preferences as Record<string, unknown>),
+                  viewLayouts:
+                    (body.preferences as Record<string, unknown>).viewLayouts &&
+                    typeof (body.preferences as Record<string, unknown>).viewLayouts === 'object' &&
+                    !Array.isArray((body.preferences as Record<string, unknown>).viewLayouts)
+                      ? {
+                          ...existing.preferences.viewLayouts,
+                          ...((body.preferences as Record<string, unknown>).viewLayouts as Record<
+                            string,
+                            unknown
+                          >),
+                        }
+                      : existing.preferences.viewLayouts,
                   notificationMatrix:
                     (body.preferences as Record<string, unknown>).notificationMatrix &&
                     typeof (body.preferences as Record<string, unknown>).notificationMatrix === 'object'
@@ -1068,6 +1080,8 @@ async function startServer() {
               SUM(CASE WHEN status <> 'done' THEN 1 ELSE 0 END) AS inbox_count,
               SUM(CASE WHEN status <> 'done' AND category = 'Inbox' THEN 1 ELSE 0 END) AS inbox_project_count,
               SUM(CASE WHEN status <> 'done' AND due_date = ? THEN 1 ELSE 0 END) AS today_count,
+              SUM(CASE WHEN status = 'done' AND due_date = ? THEN 1 ELSE 0 END) AS today_done_count,
+              SUM(CASE WHEN due_date = ? THEN 1 ELSE 0 END) AS today_total_count,
               SUM(CASE WHEN status <> 'done' AND due_date IS NOT NULL AND due_date < ? THEN 1 ELSE 0 END) AS overdue_count,
               SUM(CASE WHEN status <> 'done' AND due_date IS NOT NULL AND due_date > ? THEN 1 ELSE 0 END) AS upcoming_count,
               SUM(CASE WHEN status <> 'done' AND category = 'Getting Started' THEN 1 ELSE 0 END) AS getting_started_count,
@@ -1078,11 +1092,13 @@ async function startServer() {
             FROM tasks
             WHERE user_id = ?`
           )
-          .get(clientDate, clientDate, clientDate, userId) as
+          .get(clientDate, clientDate, clientDate, clientDate, clientDate, userId) as
           | {
               inbox_count?: number;
               inbox_project_count?: number;
               today_count?: number;
+              today_done_count?: number;
+              today_total_count?: number;
               overdue_count?: number;
               upcoming_count?: number;
               getting_started_count?: number;
@@ -1095,6 +1111,8 @@ async function startServer() {
         return {
           inboxCount: Number(row?.inbox_count ?? 0),
           todayCount: Number(row?.today_count ?? 0),
+          todayDoneCount: Number(row?.today_done_count ?? 0),
+          todayTotalCount: Number(row?.today_total_count ?? 0),
           overdueCount: Number(row?.overdue_count ?? 0),
           upcomingCount: Number(row?.upcoming_count ?? 0),
           projectCounts: {
@@ -1126,12 +1144,12 @@ async function startServer() {
               `
               SELECT * FROM tasks
               WHERE user_id = ?
+                AND status <> 'done'
                 AND (
                   due_date = ?
-                  OR (due_date < ? AND status <> 'done')
+                  OR due_date < ?
                 )
               ORDER BY
-                CASE WHEN status = 'done' THEN 1 ELSE 0 END ASC,
                 COALESCE(due_date, '9999-12-31') ASC,
                 CASE WHEN due_time IS NULL THEN 1 ELSE 0 END ASC,
                 COALESCE(due_time, '') ASC,
@@ -1156,9 +1174,8 @@ async function startServer() {
             .prepare(
               `
               SELECT * FROM tasks
-              WHERE user_id = ? AND due_date = ?
+              WHERE user_id = ? AND status <> 'done' AND due_date = ?
               ORDER BY
-                CASE WHEN status = 'done' THEN 1 ELSE 0 END ASC,
                 CASE WHEN due_time IS NULL THEN 1 ELSE 0 END ASC,
                 COALESCE(due_time, '') ASC,
                 created_at ASC
@@ -1183,10 +1200,10 @@ async function startServer() {
               `
               SELECT * FROM tasks
               WHERE user_id = ?
+                AND status <> 'done'
                 AND due_date IS NOT NULL
                 AND due_date > ?
               ORDER BY
-                CASE WHEN status = 'done' THEN 1 ELSE 0 END ASC,
                 due_date ASC,
                 CASE WHEN due_time IS NULL THEN 1 ELSE 0 END ASC,
                 COALESCE(due_time, '') ASC,
@@ -1213,9 +1230,8 @@ async function startServer() {
                   .prepare(
                     `
                     SELECT * FROM tasks
-                    WHERE user_id = ? AND due_date >= ? AND due_date <= ?
+                    WHERE user_id = ? AND status <> 'done' AND due_date >= ? AND due_date <= ?
                     ORDER BY
-                      CASE WHEN status = 'done' THEN 1 ELSE 0 END ASC,
                       due_date ASC,
                       CASE WHEN due_time IS NULL THEN 1 ELSE 0 END ASC,
                       COALESCE(due_time, '') ASC,
@@ -1227,9 +1243,8 @@ async function startServer() {
                   .prepare(
                     `
                     SELECT * FROM tasks
-                    WHERE user_id = ? AND due_date IS NOT NULL
+                    WHERE user_id = ? AND status <> 'done' AND due_date IS NOT NULL
                     ORDER BY
-                      CASE WHEN status = 'done' THEN 1 ELSE 0 END ASC,
                       due_date ASC,
                       CASE WHEN due_time IS NULL THEN 1 ELSE 0 END ASC,
                       COALESCE(due_time, '') ASC,
@@ -1254,8 +1269,8 @@ async function startServer() {
             .prepare(
               `
               SELECT * FROM tasks
-              WHERE user_id = ?
-              ORDER BY CASE status WHEN 'todo' THEN 0 WHEN 'doing' THEN 1 ELSE 2 END ASC,
+              WHERE user_id = ? AND status <> 'done'
+              ORDER BY CASE status WHEN 'todo' THEN 0 ELSE 1 END ASC,
                        CASE WHEN due_date IS NULL THEN 1 ELSE 0 END ASC,
                        COALESCE(due_date, '9999-12-31') ASC,
                        CASE WHEN due_time IS NULL THEN 1 ELSE 0 END ASC,
@@ -1271,6 +1286,40 @@ async function startServer() {
             page: 1,
             pageSize: tasks.length,
             hasMore: false,
+            counts,
+          });
+          return;
+        }
+
+        if (query.view === 'completed') {
+          const whereClauses: string[] = ['user_id = ?', "status = 'done'"];
+          const whereParams: Array<string | number> = [user.id];
+          if (query.category) {
+            whereClauses.push('category = ?');
+            whereParams.push(query.category);
+          }
+          if (query.priority) {
+            whereClauses.push('priority = ?');
+            whereParams.push(query.priority);
+          }
+          const whereSql = whereClauses.join(' AND ');
+          const countRow = db
+            .prepare(`SELECT COUNT(*) AS total FROM tasks WHERE ${whereSql}`)
+            .get(...whereParams) as { total?: number } | undefined;
+          const totalCount = Number(countRow?.total ?? 0);
+          const offset = (query.page - 1) * query.pageSize;
+          const rows = db
+            .prepare(
+              `SELECT * FROM tasks WHERE ${whereSql} ORDER BY updated_at DESC, created_at DESC LIMIT ? OFFSET ?`
+            )
+            .all(...whereParams, query.pageSize, offset) as Array<Record<string, unknown>>;
+          const tasks = rows.map(mapSqliteRow);
+          res.json({
+            tasks,
+            totalCount,
+            page: query.page,
+            pageSize: query.pageSize,
+            hasMore: offset + tasks.length < totalCount,
             counts,
           });
           return;
@@ -1683,7 +1732,14 @@ async function startServer() {
           nextStatus === 'done' &&
           nextRepeat !== 'none' &&
           !existing.recurrenceSpawned;
-        const nextRecurrenceSpawned = existing.recurrenceSpawned || shouldSpawnNext ? 1 : 0;
+        const nextRecurrenceSpawned =
+          'recurrenceSpawned' in body && typeof body.recurrenceSpawned === 'boolean'
+            ? body.recurrenceSpawned
+              ? 1
+              : 0
+            : existing.recurrenceSpawned || shouldSpawnNext
+              ? 1
+              : 0;
         const nowIso = new Date().toISOString();
 
         db.prepare(

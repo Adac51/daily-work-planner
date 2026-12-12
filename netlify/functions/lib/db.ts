@@ -247,6 +247,8 @@ export async function getUserSidebarCounts(
       COUNT(*) FILTER (WHERE status <> 'done')::int AS inbox_count,
       COUNT(*) FILTER (WHERE status <> 'done' AND category = 'Inbox')::int AS inbox_project_count,
       COUNT(*) FILTER (WHERE status <> 'done' AND due_date = ${clientDate})::int AS today_count,
+      COUNT(*) FILTER (WHERE status = 'done' AND due_date = ${clientDate})::int AS today_done_count,
+      COUNT(*) FILTER (WHERE due_date = ${clientDate})::int AS today_total_count,
       COUNT(*) FILTER (WHERE status <> 'done' AND due_date IS NOT NULL AND due_date < ${clientDate})::int AS overdue_count,
       COUNT(*) FILTER (WHERE status <> 'done' AND due_date IS NOT NULL AND due_date > ${clientDate})::int AS upcoming_count,
       COUNT(*) FILTER (WHERE status <> 'done' AND category = 'Getting Started')::int AS getting_started_count,
@@ -261,6 +263,8 @@ export async function getUserSidebarCounts(
   return {
     inboxCount: Number(row?.inbox_count ?? 0),
     todayCount: Number(row?.today_count ?? 0),
+    todayDoneCount: Number(row?.today_done_count ?? 0),
+    todayTotalCount: Number(row?.today_total_count ?? 0),
     overdueCount: Number(row?.overdue_count ?? 0),
     upcomingCount: Number(row?.upcoming_count ?? 0),
     projectCounts: {

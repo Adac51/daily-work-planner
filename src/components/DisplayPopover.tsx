@@ -1,14 +1,22 @@
 import { CalendarDays, Columns3, List, X } from 'lucide-react';
-import type { Category, DoneFilter, PlannerView, Priority, SortBy } from '../types/task';
+import type {
+  Category,
+  DisplayLayout,
+  DoneFilter,
+  Priority,
+  SortBy,
+} from '../types/task';
 
 interface DisplayPopoverProps {
   open: boolean;
-  layoutMode: 'list' | 'board' | 'calendar';
+  layoutMode: DisplayLayout;
   sortBy: SortBy;
   category: 'All' | Category;
   priority: 'All' | Priority;
   doneFilter: DoneFilter;
-  onChangeLayout: (view: PlannerView) => void;
+  showStatusFilter?: boolean;
+  showLayoutSwitcher?: boolean;
+  onChangeLayout: (layout: DisplayLayout) => void;
   onChangeSort: (sort: SortBy) => void;
   onChangeCategory: (cat: 'All' | Category) => void;
   onChangePriority: (pri: 'All' | Priority) => void;
@@ -42,6 +50,8 @@ export function DisplayPopover({
   category,
   priority,
   doneFilter,
+  showStatusFilter = false,
+  showLayoutSwitcher = true,
   onChangeLayout,
   onChangeSort,
   onChangeCategory,
@@ -87,49 +97,54 @@ export function DisplayPopover({
 
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))] sm:pt-1 sm:pb-4">
           {/* Layout Switcher */}
-          <div>
-            <p className="mb-1.5 text-xs font-semibold text-[#6B7280] dark:text-[#999999]">
-              Layout
-            </p>
-            <div className="grid grid-cols-3 gap-1.5 rounded-lg bg-[#FBF6F0] p-1 dark:bg-[#1E1E1E]">
-              <button
-                type="button"
-                onClick={() => onChangeLayout('today')}
-                className={`flex min-h-[34px] items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors ${
-                  layoutMode === 'list'
-                    ? 'bg-white text-[#1F1F1F] shadow-xs dark:bg-[#303030] dark:text-white'
-                    : 'text-[#6B7280] dark:text-[#999999]'
-                }`}
-              >
-                <List className="h-3.5 w-3.5" />
-                <span>List</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangeLayout('board')}
-                className={`flex min-h-[34px] items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors ${
-                  layoutMode === 'board'
-                    ? 'bg-white text-[#1F1F1F] shadow-xs dark:bg-[#303030] dark:text-white'
-                    : 'text-[#6B7280] dark:text-[#999999]'
-                }`}
-              >
-                <Columns3 className="h-3.5 w-3.5" />
-                <span>Board</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangeLayout('calendar')}
-                className={`flex min-h-[34px] items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors ${
-                  layoutMode === 'calendar'
-                    ? 'bg-white text-[#1F1F1F] shadow-xs dark:bg-[#303030] dark:text-white'
-                    : 'text-[#6B7280] dark:text-[#999999]'
-                }`}
-              >
-                <CalendarDays className="h-3.5 w-3.5" />
-                <span>Calendar</span>
-              </button>
+          {showLayoutSwitcher && (
+            <div>
+              <p className="mb-1.5 text-xs font-semibold text-[#6B7280] dark:text-[#999999]">
+                Layout
+              </p>
+              <div className="grid grid-cols-3 gap-1.5 rounded-lg bg-[#FBF6F0] p-1 dark:bg-[#1E1E1E]">
+                <button
+                  type="button"
+                  data-testid="display-layout-list"
+                  onClick={() => onChangeLayout('list')}
+                  className={`flex min-h-[34px] items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors ${
+                    layoutMode === 'list'
+                      ? 'bg-white text-[#1F1F1F] shadow-xs dark:bg-[#303030] dark:text-white'
+                      : 'text-[#6B7280] dark:text-[#999999]'
+                  }`}
+                >
+                  <List className="h-3.5 w-3.5" />
+                  <span>List</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="display-layout-board"
+                  onClick={() => onChangeLayout('board')}
+                  className={`flex min-h-[34px] items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors ${
+                    layoutMode === 'board'
+                      ? 'bg-white text-[#1F1F1F] shadow-xs dark:bg-[#303030] dark:text-white'
+                      : 'text-[#6B7280] dark:text-[#999999]'
+                  }`}
+                >
+                  <Columns3 className="h-3.5 w-3.5" />
+                  <span>Board</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="display-layout-calendar"
+                  onClick={() => onChangeLayout('calendar')}
+                  className={`flex min-h-[34px] items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors ${
+                    layoutMode === 'calendar'
+                      ? 'bg-white text-[#1F1F1F] shadow-xs dark:bg-[#303030] dark:text-white'
+                      : 'text-[#6B7280] dark:text-[#999999]'
+                  }`}
+                >
+                  <CalendarDays className="h-3.5 w-3.5" />
+                  <span>Calendar</span>
+                </button>
+              </div>
             </div>
-          </div>
+          )}
 
           {/* Sort */}
           <div>
@@ -157,34 +172,36 @@ export function DisplayPopover({
             </div>
           </div>
 
-          {/* Filter: Status */}
-          <div>
-            <p className="mb-1.5 text-xs font-semibold text-[#6B7280] dark:text-[#999999]">
-              Status
-            </p>
-            <div className="grid grid-cols-3 gap-1.5">
-              {(
-                [
-                  { value: 'all', label: 'All' },
-                  { value: 'not_done', label: 'Incomplete' },
-                  { value: 'done', label: 'Completed' },
-                ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.value}
-                  type="button"
-                  onClick={() => onChangeDoneFilter(opt.value)}
-                  className={`min-h-[34px] rounded-lg border px-2 text-xs font-medium transition-colors ${
-                    doneFilter === opt.value
-                      ? 'border-[var(--dwp-accent)] bg-[var(--dwp-accent-wash)] text-[var(--dwp-accent)]'
-                      : 'border-[#E6E1DA] text-[#1F1F1F] hover:bg-[#FBF6F0] dark:border-[#343434] dark:text-white dark:hover:bg-[#2F2F2F]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
+          {/* Filter: Status (Search mode only) */}
+          {showStatusFilter && (
+            <div>
+              <p className="mb-1.5 text-xs font-semibold text-[#6B7280] dark:text-[#999999]">
+                Status
+              </p>
+              <div className="grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    { value: 'all', label: 'All' },
+                    { value: 'not_done', label: 'Incomplete' },
+                    { value: 'done', label: 'Completed' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => onChangeDoneFilter(opt.value)}
+                    className={`min-h-[34px] rounded-lg border px-2 text-xs font-medium transition-colors ${
+                      doneFilter === opt.value
+                        ? 'border-[var(--dwp-accent)] bg-[var(--dwp-accent-wash)] text-[var(--dwp-accent)]'
+                        : 'border-[#E6E1DA] text-[#1F1F1F] hover:bg-[#FBF6F0] dark:border-[#343434] dark:text-white dark:hover:bg-[#2F2F2F]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
             </div>
-          </div>
+          )}
 
           {/* Filter: Project */}
           <div>

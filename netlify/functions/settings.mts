@@ -78,6 +78,18 @@ export default async function handler(req: Request): Promise<Response> {
             ? {
                 ...existing.preferences,
                 ...(body.preferences as Record<string, unknown>),
+                viewLayouts:
+                  (body.preferences as Record<string, unknown>).viewLayouts &&
+                  typeof (body.preferences as Record<string, unknown>).viewLayouts === 'object' &&
+                  !Array.isArray((body.preferences as Record<string, unknown>).viewLayouts)
+                    ? {
+                        ...existing.preferences.viewLayouts,
+                        ...((body.preferences as Record<string, unknown>).viewLayouts as Record<
+                          string,
+                          unknown
+                        >),
+                      }
+                    : existing.preferences.viewLayouts,
                 notificationMatrix:
                   (body.preferences as Record<string, unknown>).notificationMatrix &&
                   typeof (body.preferences as Record<string, unknown>).notificationMatrix === 'object'

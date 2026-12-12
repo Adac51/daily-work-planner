@@ -2,13 +2,24 @@ export type Priority = 'High' | 'Medium' | 'Low' | 'None';
 export type Category = 'Inbox' | 'Getting Started' | 'Work' | 'School' | 'Personal' | 'Errand';
 export type TaskStatus = 'todo' | 'doing' | 'done';
 export type RepeatRule = 'none' | 'daily' | 'weekly';
-export type PlannerView = 'myDay' | 'today' | 'upcoming' | 'inbox' | 'all' | 'board' | 'calendar';
+export type PlannerView =
+  | 'myDay'
+  | 'today'
+  | 'upcoming'
+  | 'inbox'
+  | 'all'
+  | 'board'
+  | 'calendar'
+  | 'completed';
+export type DisplayLayout = 'list' | 'board' | 'calendar';
 export type DoneFilter = 'all' | 'not_done' | 'done';
 export type SortBy = 'dueDate' | 'priority';
 
 export interface SidebarCounts {
   inboxCount: number;
   todayCount: number;
+  todayDoneCount?: number;
+  todayTotalCount?: number;
   overdueCount: number;
   upcomingCount: number;
   projectCounts: Record<Category, number>;
@@ -51,6 +62,7 @@ export interface TaskInput {
   reminderTime?: string | null;
   repeat?: RepeatRule;
   isFocus?: boolean;
+  recurrenceSpawned?: boolean;
   priority: Priority;
   category: Category;
   label?: string | null;

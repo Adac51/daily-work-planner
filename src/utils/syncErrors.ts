@@ -1,4 +1,4 @@
-import type { SortBy } from '../types/task.ts';
+import type { Category, DisplayLayout, PlannerView, SortBy } from '../types/task.ts';
 
 export const SAVE_ERROR_MESSAGE = 'Could not save — check internet and try again';
 
@@ -39,6 +39,7 @@ export interface UserPreferences {
   sidebarCollapsed: boolean;
   showUpcomingCount: boolean;
   dailyGoal: number;
+  viewLayouts: Record<string, DisplayLayout>;
   notificationMatrix: Record<NotificationRowKey, NotificationChannelSetting>;
   dailyDigestEmail: boolean;
   whatsNewEmail: boolean;
@@ -76,10 +77,11 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   mobileNotifications: true,
   emailReminders: false,
   smartDateParsing: true,
-  showCompletedInLists: true,
+  showCompletedInLists: false,
   sidebarCollapsed: false,
   showUpcomingCount: true,
   dailyGoal: 5,
+  viewLayouts: {},
   notificationMatrix: { ...DEFAULT_NOTIFICATION_MATRIX },
   dailyDigestEmail: false,
   whatsNewEmail: true,
@@ -115,6 +117,28 @@ export function resolveEffectiveDarkMode(
   return prefersDarkSystem;
 }
 
+const VALID_DISPLAY_LAYOUTS = new Set<DisplayLayout>(['list', 'board', 'calendar']);
+
+export function getViewLayoutKey(view: PlannerView, category: 'All' | Category): string {
+  if (view === 'all' && category !== 'All') {
+    return `project:${category}`;
+  }
+  return view;
+}
+
+export function resolveViewLayout(
+  preferences: Pick<UserPreferences, 'viewLayouts'> | undefined,
+  view: PlannerView,
+  category: 'All' | Category
+): DisplayLayout {
+  if (view === 'board') return 'board';
+  if (view === 'calendar') return 'calendar';
+  if (view === 'completed') return 'list';
+  const key = getViewLayoutKey(view, category);
+  const stored = preferences?.viewLayouts?.[key];
+  return stored && VALID_DISPLAY_LAYOUTS.has(stored) ? stored : 'list';
+}
+
 export function normalizeUserSettings(
   raw: Record<string, unknown> | null | undefined
 ): UserSettings {
@@ -123,6 +147,7 @@ export function normalizeUserSettings(
       ...DEFAULT_USER_SETTINGS,
       preferences: {
         ...DEFAULT_USER_PREFERENCES,
+        viewLayouts: {},
         notificationMatrix: { ...DEFAULT_NOTIFICATION_MATRIX },
       },
     };
@@ -241,6 +266,24 @@ export function normalizeUserSettings(
       rawPrefs.dailyGoal <= 50
         ? Math.round(rawPrefs.dailyGoal)
         : DEFAULT_USER_PREFERENCES.dailyGoal,
+    viewLayouts: (() => {
+      const normalized: Record<string, DisplayLayout> = {};
+      const rawLayouts = rawPrefs.viewLayouts;
+      if (rawLayouts && typeof rawLayouts === 'object' && !Array.isArray(rawLayouts)) {
+        for (const [key, val] of Object.entries(rawLayouts as Record<string, unknown>)) {
+          if (
+            typeof key === 'string' &&
+            key.length > 0 &&
+            key.length <= 64 &&
+            typeof val === 'string' &&
+            VALID_DISPLAY_LAYOUTS.has(val as DisplayLayout)
+          ) {
+            normalized[key] = val as DisplayLayout;
+          }
+        }
+      }
+      return normalized;
+    })(),
     notificationMatrix,
     dailyDigestEmail:
       typeof rawPrefs.dailyDigestEmail === 'boolean'

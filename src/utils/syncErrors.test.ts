@@ -3,8 +3,10 @@ import test from 'node:test';
 import {
   DEFAULT_USER_SETTINGS,
   formatDatabaseWriteError,
+  getViewLayoutKey,
   normalizeUserSettings,
   resolveEffectiveDarkMode,
+  resolveViewLayout,
   SAVE_ERROR_MESSAGE,
 } from './syncErrors';
 
@@ -54,3 +56,34 @@ test('formatDatabaseWriteError maps network failures to exact retry message', ()
   assert.equal(formatDatabaseWriteError(new Error('Failed to fetch')), SAVE_ERROR_MESSAGE);
   assert.equal(formatDatabaseWriteError(new Error('Task title is required.')), 'Task title is required.');
 });
+
+test('getViewLayoutKey and resolveViewLayout persist per-view and per-project layout choices', () => {
+  assert.equal(getViewLayoutKey('inbox', 'All'), 'inbox');
+  assert.equal(getViewLayoutKey('inbox', 'Work'), 'inbox');
+  assert.equal(getViewLayoutKey('today', 'All'), 'today');
+  assert.equal(getViewLayoutKey('all', 'All'), 'all');
+  assert.equal(getViewLayoutKey('all', 'Work'), 'project:Work');
+
+  const normalized = normalizeUserSettings({
+    preferences: {
+      viewLayouts: {
+        inbox: 'board',
+        today: 'calendar',
+        'project:Work': 'board',
+        invalidKey: 'grid',
+      },
+    },
+  });
+
+  assert.deepEqual(normalized.preferences.viewLayouts, {
+    inbox: 'board',
+    today: 'calendar',
+    'project:Work': 'board',
+  });
+  assert.equal(resolveViewLayout(normalized.preferences, 'inbox', 'All'), 'board');
+  assert.equal(resolveViewLayout(normalized.preferences, 'today', 'All'), 'calendar');
+  assert.equal(resolveViewLayout(normalized.preferences, 'all', 'Work'), 'board');
+  assert.equal(resolveViewLayout(normalized.preferences, 'upcoming', 'All'), 'list');
+  assert.equal(resolveViewLayout(normalized.preferences, 'completed', 'All'), 'list');
+});
+
