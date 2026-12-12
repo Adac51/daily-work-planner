@@ -2042,6 +2042,9 @@ export function App() {
         onSaveSettings={handleSaveSettings}
         onDownloadBackup={handleDownloadBackup}
         onOpenCalendar={() => handleSelectView('calendar', 'All')}
+        onCalendarSynced={() => {
+          void loadTasksForView(filtersRef.current.view, { silent: false });
+        }}
         onSignOut={handleSignOut}
       />
 

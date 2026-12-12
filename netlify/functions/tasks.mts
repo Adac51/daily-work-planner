@@ -12,6 +12,11 @@ import {
   mapTaskRow,
   resolvePgSessionUser,
 } from './lib/db.ts';
+import {
+  createPgCalendarStoreAdapter,
+  pushTaskDeleteToGoogleCalendar,
+  pushTaskUpsertToGoogleCalendar,
+} from './lib/googleCalendarService.ts';
 
 const VALID_PRIORITIES = new Set<Priority>(['High', 'Medium', 'Low', 'None']);
 const VALID_CATEGORIES = new Set<Category>([
@@ -506,8 +511,10 @@ export default async function handler(req: Request): Promise<Response> {
         )
         RETURNING id, title, notes, due_date, due_time, reminder_time, repeat_rule, is_focus, recurrence_spawned, priority, category, label, duration_minutes, status, subtasks, photo_key, photo_mime, photo_url, created_at, updated_at
       `;
+      const createdTask = mapTaskRow(inserted[0] as Record<string, unknown>);
+      await pushTaskUpsertToGoogleCalendar(createPgCalendarStoreAdapter(), user.id, createdTask);
       const counts = await getUserSidebarCounts(user.id, clientDate);
-      return jsonResponse({ task: mapTaskRow(inserted[0] as Record<string, unknown>), counts }, 201);
+      return jsonResponse({ task: createdTask, counts }, 201);
     }
 
     if ((req.method === 'PATCH' || req.method === 'PUT') && taskId) {
@@ -655,15 +662,23 @@ export default async function handler(req: Request): Promise<Response> {
         }
       }
 
+      const updatedTask = mapTaskRow(updated[0] as Record<string, unknown>);
+      const calendarStore = createPgCalendarStoreAdapter();
+      await pushTaskUpsertToGoogleCalendar(calendarStore, user.id, updatedTask);
+      if (createdRecurringTask) {
+        await pushTaskUpsertToGoogleCalendar(calendarStore, user.id, createdRecurringTask);
+      }
+
       const counts = await getUserSidebarCounts(user.id, clientDate);
       return jsonResponse({
-        task: mapTaskRow(updated[0] as Record<string, unknown>),
+        task: updatedTask,
         createdRecurringTask,
         counts,
       });
     }
 
     if (req.method === 'DELETE' && taskId) {
+      await pushTaskDeleteToGoogleCalendar(createPgCalendarStoreAdapter(), user.id, taskId);
       const deleted = await sql`
         DELETE FROM tasks
         WHERE id = ${taskId} AND user_id = ${user.id}

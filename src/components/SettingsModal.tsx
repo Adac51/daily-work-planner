@@ -11,17 +11,29 @@ import {
   ChevronRight,
   CreditCard,
   Download,
+  ExternalLink,
   Palette,
   PanelLeft,
   Plug,
+  RefreshCw,
   Settings2,
   ShieldCheck,
   Smartphone,
   Sparkles,
+  Unlink,
   User as UserIcon,
   X,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  CalendarSyncError,
+  DEFAULT_GOOGLE_CALENDAR_TESTING_NOTE,
+  disconnectGoogleCalendar,
+  fetchGoogleCalendarStatus,
+  getGoogleCalendarConnectUrl,
+  syncGoogleCalendarNow,
+  type GoogleCalendarStatus,
+} from '../api/calendarApi';
 import type { AuthUser } from '../types/auth';
 import type { SortBy } from '../types/task';
 import { playAlarmCycle, unlockReminderAudio } from '../utils/sound';
@@ -56,6 +68,7 @@ interface SettingsModalProps {
   onSaveSettings: (next: UserSettings) => Promise<void>;
   onDownloadBackup: () => Promise<void>;
   onOpenCalendar: () => void;
+  onCalendarSynced?: () => void;
   onSignOut: () => void;
 }
 
@@ -106,6 +119,7 @@ export function SettingsModal({
   onSaveSettings,
   onDownloadBackup,
   onOpenCalendar,
+  onCalendarSynced,
   onSignOut,
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
@@ -117,7 +131,32 @@ export function SettingsModal({
   const [testReminderChip, setTestReminderChip] = useState<string | null>(null);
   const [helpExpanded, setHelpExpanded] = useState(false);
 
+  const [calendarStatus, setCalendarStatus] = useState<GoogleCalendarStatus | null>(null);
+  const [calendarLoading, setCalendarLoading] = useState(false);
+  const [calendarConnecting, setCalendarConnecting] = useState(false);
+  const [calendarSyncing, setCalendarSyncing] = useState(false);
+  const [calendarDisconnecting, setCalendarDisconnecting] = useState(false);
+  const [calendarError, setCalendarError] = useState<string | null>(null);
+  const [calendarNotice, setCalendarNotice] = useState<string | null>(null);
+  const [blockedAuthUrl, setBlockedAuthUrl] = useState<string | null>(null);
+
   const wasOpenRef = useRef(false);
+  const oauthCleanupRef = useRef<(() => void) | null>(null);
+
+  const loadCalendarStatus = useCallback(async () => {
+    setCalendarLoading(true);
+    try {
+      const status = await fetchGoogleCalendarStatus();
+      setCalendarStatus(status);
+      setCalendarError(null);
+    } catch (err) {
+      setCalendarError(
+        err instanceof Error ? err.message : 'Could not load Google Calendar status.'
+      );
+    } finally {
+      setCalendarLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     // Only reset draft & tab when modal transitions from closed -> open,
@@ -129,9 +168,25 @@ export function SettingsModal({
       setErrorMessage(null);
       setTestReminderChip(null);
       setHelpExpanded(false);
+      setCalendarError(null);
+      setCalendarNotice(null);
+      setBlockedAuthUrl(null);
+      void loadCalendarStatus();
+    }
+    if (!open && wasOpenRef.current) {
+      oauthCleanupRef.current?.();
+      oauthCleanupRef.current = null;
+      setCalendarConnecting(false);
     }
     wasOpenRef.current = open;
-  }, [open, settings, initialTab]);
+  }, [open, settings, initialTab, loadCalendarStatus]);
+
+  useEffect(() => {
+    return () => {
+      oauthCleanupRef.current?.();
+      oauthCleanupRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -143,6 +198,152 @@ export function SettingsModal({
   }, [open, onClose]);
 
   if (!open) return null;
+
+  const handleConnectGoogleCalendar = async () => {
+    oauthCleanupRef.current?.();
+    oauthCleanupRef.current = null;
+    setCalendarConnecting(true);
+    setCalendarError(null);
+    setCalendarNotice(null);
+    setBlockedAuthUrl(null);
+
+    try {
+      const { url } = await getGoogleCalendarConnectUrl();
+      const popup = window.open(
+        url,
+        'google_calendar_oauth',
+        'width=540,height=680,resizable=yes,scrollbars=yes'
+      );
+
+      if (!popup || popup.closed) {
+        setBlockedAuthUrl(url);
+        setCalendarConnecting(false);
+        const onWindowFocus = () => {
+          void loadCalendarStatus();
+        };
+        window.addEventListener('focus', onWindowFocus, { once: true });
+        oauthCleanupRef.current = () => {
+          window.removeEventListener('focus', onWindowFocus);
+        };
+        return;
+      }
+
+      let settled = false;
+      const cleanup = () => {
+        window.removeEventListener('message', onMessage);
+        window.clearInterval(pollTimer);
+        window.clearTimeout(timeoutTimer);
+        oauthCleanupRef.current = null;
+      };
+
+      const onMessage = (event: MessageEvent) => {
+        if (event.origin !== window.location.origin) return;
+        if (event.source && event.source !== popup) return;
+        const data = event.data as
+          | { type?: string; provider?: string; error?: string }
+          | undefined;
+        if (!data || data.provider !== 'google_calendar') return;
+
+        if (data.type === 'OAUTH_AUTH_SUCCESS') {
+          settled = true;
+          cleanup();
+          setCalendarConnecting(false);
+          setCalendarError(null);
+          setCalendarNotice('Google Calendar connected. Click Sync now to run your first sync.');
+          void loadCalendarStatus();
+          onCalendarSynced?.();
+        } else if (data.type === 'OAUTH_AUTH_ERROR') {
+          settled = true;
+          cleanup();
+          setCalendarConnecting(false);
+          setCalendarError(data.error || 'Google Calendar authorization failed.');
+          void loadCalendarStatus();
+        }
+      };
+
+      const pollTimer = window.setInterval(() => {
+        if (popup.closed && !settled) {
+          settled = true;
+          cleanup();
+          setCalendarConnecting(false);
+          void loadCalendarStatus();
+        }
+      }, 400);
+
+      const timeoutTimer = window.setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          setCalendarConnecting(false);
+        }
+      }, 5 * 60 * 1000);
+
+      window.addEventListener('message', onMessage);
+      oauthCleanupRef.current = cleanup;
+    } catch (err) {
+      setCalendarConnecting(false);
+      setCalendarError(
+        err instanceof Error ? err.message : 'Could not start Google Calendar connection.'
+      );
+    }
+  };
+
+  const handleSyncGoogleCalendar = async () => {
+    setCalendarSyncing(true);
+    setCalendarError(null);
+    setCalendarNotice(null);
+    try {
+      const result = await syncGoogleCalendarNow();
+      setCalendarStatus(result.status);
+      const parts = [
+        `${result.imported} imported`,
+        `${result.exported} exported`,
+        `${result.updated} updated`,
+      ];
+      if (result.removed > 0) {
+        parts.push(`${result.removed} unlinked`);
+      }
+      setCalendarNotice(`Synced primary calendar — ${parts.join(', ')}.`);
+      onCalendarSynced?.();
+    } catch (err) {
+      if (err instanceof CalendarSyncError && err.status) {
+        setCalendarStatus(err.status);
+      }
+      setCalendarError(
+        err instanceof Error ? err.message : 'Google Calendar sync failed.'
+      );
+    } finally {
+      setCalendarSyncing(false);
+    }
+  };
+
+  const handleDisconnectGoogleCalendar = async () => {
+    setCalendarDisconnecting(true);
+    setCalendarError(null);
+    setCalendarNotice(null);
+    try {
+      const nextStatus = await disconnectGoogleCalendar();
+      setCalendarStatus(nextStatus);
+      setCalendarNotice('Google Calendar disconnected. Your local tasks were kept intact.');
+      onCalendarSynced?.();
+    } catch (err) {
+      setCalendarError(
+        err instanceof Error ? err.message : 'Could not disconnect Google Calendar.'
+      );
+    } finally {
+      setCalendarDisconnecting(false);
+    }
+  };
+
+  const formatLastSynced = (iso: string | null) => {
+    if (!iso) return 'Not synced yet';
+    const parsed = new Date(iso);
+    if (Number.isNaN(parsed.getTime())) return 'Not synced yet';
+    return parsed.toLocaleString(undefined, {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    });
+  };
 
   const commitPatch = async (next: UserSettings, closeOnDone = false) => {
     setSaving(true);
@@ -1112,19 +1313,37 @@ export function SettingsModal({
                   </span>
                 </div>
 
-                <div className="flex items-center justify-between rounded-xl border border-[#EFECE6] p-4 dark:border-[#2C2C2C]">
-                  <div>
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#EFECE6] p-4 dark:border-[#2C2C2C]">
+                  <div className="min-w-0">
                     <p className="text-sm font-semibold text-[#1F1F1F] dark:text-white">
                       Google Calendar
                     </p>
-                    <p className="text-xs text-[#6B7280] dark:text-[#999999]">
-                      Two-way sync requires Google Cloud OAuth credentials on the server
+                    <p className="truncate text-xs text-[#6B7280] dark:text-[#999999]">
+                      {calendarStatus?.connected
+                        ? `Connected as ${calendarStatus.connectedEmail || 'Primary calendar'}`
+                        : 'Two-way primary calendar sync via server-side OAuth'}
                     </p>
                   </div>
-                  <span className="inline-flex items-center gap-1 rounded bg-[#FEF2F2] px-2 py-0.5 text-xs font-semibold text-[#B91C1C] dark:bg-[#3A1E1E] dark:text-[#FCA5A5]">
-                    <AlertCircle className="h-3.5 w-3.5" />
-                    Not connected
-                  </span>
+                  <div className="flex items-center gap-2">
+                    {calendarStatus?.connected ? (
+                      <span className="inline-flex items-center gap-1 rounded bg-[#F0FDF4] px-2 py-0.5 text-xs font-semibold text-[#15803D] dark:bg-[#172E1E] dark:text-[#86EFAC]">
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        Connected
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 rounded bg-[#FEF2F2] px-2 py-0.5 text-xs font-semibold text-[#B91C1C] dark:bg-[#3A1E1E] dark:text-[#FCA5A5]">
+                        <AlertCircle className="h-3.5 w-3.5" />
+                        Not connected
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('calendars')}
+                      className="rounded-lg border border-[#E6E1DA] px-2.5 py-1 text-xs font-semibold text-[#1F1F1F] hover:bg-[#FBF6F0] dark:border-[#343434] dark:text-white dark:hover:bg-[#2A2A2A]"
+                    >
+                      Manage
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
@@ -1162,45 +1381,164 @@ export function SettingsModal({
                         Google Calendar Sync
                       </h4>
                       <p className="mt-0.5 text-xs text-[#6B7280] dark:text-[#999999]">
-                        Server-side OAuth token exchange &amp; two-way event sync
+                        Primary calendar · Imports land in Inbox · Auto-pushes dated task edits
                       </p>
                     </div>
-                    <span
-                      data-testid="google-calendar-status"
-                      className="inline-flex items-center gap-1 rounded bg-[#FEF2F2] px-2.5 py-1 text-xs font-semibold text-[#B91C1C] dark:bg-[#3A1E1E] dark:text-[#FCA5A5]"
-                    >
-                      <AlertCircle className="h-3.5 w-3.5" />
-                      Not connected
-                    </span>
+                    {calendarStatus?.connected ? (
+                      <span
+                        data-testid="google-calendar-status"
+                        className="inline-flex items-center gap-1 rounded bg-[#F0FDF4] px-2.5 py-1 text-xs font-semibold text-[#15803D] dark:bg-[#172E1E] dark:text-[#86EFAC]"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        Connected
+                      </span>
+                    ) : (
+                      <span
+                        data-testid="google-calendar-status"
+                        className="inline-flex items-center gap-1 rounded bg-[#FEF2F2] px-2.5 py-1 text-xs font-semibold text-[#B91C1C] dark:bg-[#3A1E1E] dark:text-[#FCA5A5]"
+                      >
+                        <AlertCircle className="h-3.5 w-3.5" />
+                        Not connected
+                      </span>
+                    )}
                   </div>
 
-                  <p className="mt-3 text-xs leading-relaxed text-[#4B5563] dark:text-[#CCCCCC]">
-                    Google Calendar sync is paused so no unverified browser tokens or simulated sync
-                    states are exposed. Complete these manual setup steps first, then add server
-                    OAuth routes:
-                  </p>
+                  {(calendarError || calendarStatus?.lastSyncError) && (
+                    <div
+                      role="alert"
+                      data-testid="google-calendar-error"
+                      className="mt-3 rounded-lg border border-[#EA5332]/40 bg-[#FEF2F2] px-3.5 py-2.5 text-xs font-medium text-[#B91C1C] dark:bg-[#3A1E1E] dark:text-[#FCA5A5]"
+                    >
+                      {calendarError || calendarStatus?.lastSyncError}
+                    </div>
+                  )}
 
-                  <ol className="mt-3 list-decimal space-y-1.5 pl-4 text-xs leading-relaxed text-[#4B5563] dark:text-[#CCCCCC]">
-                    <li>
-                      Open Google Cloud Console for project <strong>methodical-facet-t6t0w</strong>{' '}
-                      and enable the <strong>Google Calendar API</strong>.
-                    </li>
-                    <li>
-                      Configure the <strong>OAuth consent screen</strong> with{' '}
-                      <code>https://www.googleapis.com/auth/calendar.events</code> and{' '}
-                      <code>https://www.googleapis.com/auth/calendar.readonly</code>.
-                    </li>
-                    <li>
-                      Create a <strong>Web application OAuth Client ID</strong> and register your
-                      live Netlify domain and preview URL as Authorized Redirect URIs (
-                      <code>.../api/calendar/google/callback</code>).
-                    </li>
-                    <li>
-                      Add <code>GOOGLE_CLIENT_ID</code> and <code>GOOGLE_CLIENT_SECRET</code> in
-                      Netlify Environment Variables (server-side only, never exposed to client
-                      bundles).
-                    </li>
-                  </ol>
+                  {calendarNotice && (
+                    <div
+                      role="status"
+                      data-testid="google-calendar-notice"
+                      className="mt-3 rounded-lg border border-[#16A34A]/30 bg-[#F0FDF4] px-3.5 py-2.5 text-xs font-medium text-[#15803D] dark:bg-[#172E1E] dark:text-[#86EFAC]"
+                    >
+                      {calendarNotice}
+                    </div>
+                  )}
+
+                  {calendarStatus?.connected ? (
+                    <div className="mt-4 space-y-4">
+                      <div className="space-y-2 rounded-xl border border-[#EFECE6] bg-[#FAF7F3] p-3.5 text-xs dark:border-[#2C2C2C] dark:bg-[#191919]">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[#6B7280] dark:text-[#999999]">
+                            Connected account
+                          </span>
+                          <span
+                            data-testid="google-calendar-email"
+                            className="font-semibold text-[#1F1F1F] dark:text-white"
+                          >
+                            {calendarStatus.connectedEmail || 'Primary Google Calendar'}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[#6B7280] dark:text-[#999999]">Last synced</span>
+                          <span
+                            data-testid="google-calendar-last-synced"
+                            className="font-medium text-[#1F1F1F] tabular-nums dark:text-white"
+                          >
+                            {formatLastSynced(calendarStatus.lastSyncedAt)}
+                          </span>
+                        </div>
+                        {(calendarStatus.importedCount > 0 || calendarStatus.exportedCount > 0) && (
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[#6B7280] dark:text-[#999999]">
+                              Linked events
+                            </span>
+                            <span className="font-medium text-[#1F1F1F] tabular-nums dark:text-white">
+                              {calendarStatus.importedCount} imported · {calendarStatus.exportedCount}{' '}
+                              exported
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <button
+                          type="button"
+                          data-testid="google-calendar-sync-button"
+                          disabled={calendarSyncing || calendarDisconnecting}
+                          onClick={() => void handleSyncGoogleCalendar()}
+                          className="inline-flex min-h-[38px] items-center gap-2 rounded-lg bg-[var(--dwp-accent)] px-4 text-xs font-semibold text-white hover:bg-[var(--dwp-accent-hover)] disabled:opacity-60"
+                        >
+                          <RefreshCw
+                            className={`h-3.5 w-3.5 ${calendarSyncing ? 'animate-spin' : ''}`}
+                          />
+                          <span>{calendarSyncing ? 'Syncing...' : 'Sync now'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          data-testid="google-calendar-disconnect-button"
+                          disabled={calendarSyncing || calendarDisconnecting}
+                          onClick={() => void handleDisconnectGoogleCalendar()}
+                          className="inline-flex min-h-[38px] items-center gap-2 rounded-lg border border-[#EA5332]/40 bg-[#FEF2F2] px-4 text-xs font-semibold text-[#B91C1C] hover:bg-[#FEE2E2] disabled:opacity-60 dark:bg-[#3A1E1E] dark:text-[#FCA5A5] dark:hover:bg-[#4A2323]"
+                        >
+                          <Unlink className="h-3.5 w-3.5" />
+                          <span>{calendarDisconnecting ? 'Disconnecting...' : 'Disconnect'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="mt-3 space-y-3">
+                      <p className="text-xs leading-relaxed text-[#4B5563] dark:text-[#CCCCCC]">
+                        Connect your Google account to sync your primary Google Calendar with Daily
+                        Work Planner. Imported calendar events appear in your Inbox, dated planner
+                        tasks export automatically without duplicates, and tokens stay encrypted on
+                        the server.
+                      </p>
+
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <button
+                          type="button"
+                          data-testid="google-calendar-connect-button"
+                          disabled={calendarConnecting || calendarLoading}
+                          onClick={() => void handleConnectGoogleCalendar()}
+                          className="inline-flex min-h-[38px] items-center gap-2 rounded-lg bg-[var(--dwp-accent)] px-4 text-xs font-semibold text-white hover:bg-[var(--dwp-accent-hover)] disabled:opacity-60"
+                        >
+                          <Calendar className="h-4 w-4" />
+                          <span>
+                            {calendarConnecting
+                              ? 'Opening Google...'
+                              : calendarLoading
+                                ? 'Checking status...'
+                                : 'Connect Google Calendar'}
+                          </span>
+                        </button>
+                      </div>
+
+                      {blockedAuthUrl && (
+                        <div className="rounded-lg border border-[#E6E1DA] bg-[#FAF7F3] px-3.5 py-2.5 text-xs text-[#4B5563] dark:border-[#2C2C2C] dark:bg-[#191919] dark:text-[#CCCCCC]">
+                          <p>Popup blocked by your browser. Continue authorization in a new tab:</p>
+                          <a
+                            href={blockedAuthUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="mt-1.5 inline-flex items-center gap-1 font-semibold text-[var(--dwp-accent)] underline"
+                          >
+                            <span>Continue to Google Calendar consent</span>
+                            <ExternalLink className="h-3.5 w-3.5" />
+                          </a>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div
+                    data-testid="google-calendar-testing-note"
+                    className="mt-4 rounded-lg border border-[#EFECE6] bg-[#FAF7F3] px-3.5 py-2.5 text-xs leading-relaxed text-[#6B7280] dark:border-[#2C2C2C] dark:bg-[#191919] dark:text-[#999999]"
+                  >
+                    <strong className="font-semibold text-[#1F1F1F] dark:text-white">
+                      Testing mode:
+                    </strong>{' '}
+                    {calendarStatus?.testingModeNote || DEFAULT_GOOGLE_CALENDAR_TESTING_NOTE}
+                  </div>
                 </div>
               </div>
             )}

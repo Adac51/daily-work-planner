@@ -41,13 +41,23 @@ export async function ensureDatabaseReady(): Promise<void> {
             to_regclass('public.photos') AS has_photos,
             to_regclass('public.tasks') AS has_tasks,
             to_regclass('public.reminder_states') AS has_reminders,
+            to_regclass('public.google_calendar_connections') AS has_gcal_conn,
+            to_regclass('public.google_oauth_pending_states') AS has_gcal_states,
+            to_regclass('public.calendar_event_links') AS has_gcal_links,
             EXISTS (
               SELECT 1
               FROM information_schema.columns
               WHERE table_schema = 'public'
                 AND table_name = 'tasks'
                 AND column_name = 'label'
-            ) AS has_label
+            ) AS has_label,
+            EXISTS (
+              SELECT 1
+              FROM information_schema.columns
+              WHERE table_schema = 'public'
+                AND table_name = 'tasks'
+                AND column_name = 'google_event_id'
+            ) AS has_google_event_id
         `;
         const row = probe[0] as Record<string, unknown> | undefined;
         if (
@@ -58,7 +68,11 @@ export async function ensureDatabaseReady(): Promise<void> {
           row.has_photos &&
           row.has_tasks &&
           row.has_reminders &&
-          row.has_label
+          row.has_gcal_conn &&
+          row.has_gcal_states &&
+          row.has_gcal_links &&
+          row.has_label &&
+          row.has_google_event_id
         ) {
           return;
         }
@@ -146,11 +160,13 @@ export async function ensureDatabaseReady(): Promise<void> {
       await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS repeat_rule TEXT NOT NULL DEFAULT 'none'`;
       await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS is_focus BOOLEAN NOT NULL DEFAULT FALSE`;
       await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS recurrence_spawned BOOLEAN NOT NULL DEFAULT FALSE`;
+      await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS google_event_id TEXT`;
       await sql`CREATE INDEX IF NOT EXISTS idx_tasks_user_id ON tasks (user_id)`;
       await sql`CREATE INDEX IF NOT EXISTS idx_tasks_user_due ON tasks (user_id, due_date, due_time)`;
       await sql`CREATE INDEX IF NOT EXISTS idx_tasks_user_status ON tasks (user_id, status)`;
       await sql`CREATE INDEX IF NOT EXISTS idx_tasks_user_category ON tasks (user_id, category, status)`;
       await sql`CREATE INDEX IF NOT EXISTS idx_tasks_user_updated ON tasks (user_id, updated_at)`;
+      await sql`CREATE INDEX IF NOT EXISTS idx_tasks_user_google_event ON tasks (user_id, google_event_id)`;
 
       await sql`
         CREATE TABLE IF NOT EXISTS reminder_states (
@@ -165,6 +181,54 @@ export async function ensureDatabaseReady(): Promise<void> {
         )
       `;
       await sql`CREATE INDEX IF NOT EXISTS idx_reminder_states_user ON reminder_states (user_id)`;
+
+      await sql`
+        CREATE TABLE IF NOT EXISTS google_calendar_connections (
+          user_id TEXT PRIMARY KEY,
+          provider TEXT NOT NULL DEFAULT 'google',
+          connected_email TEXT NOT NULL DEFAULT '',
+          calendar_id TEXT NOT NULL DEFAULT 'primary',
+          encrypted_refresh_token TEXT NOT NULL,
+          encrypted_access_token TEXT,
+          token_expires_at TIMESTAMPTZ,
+          scope TEXT NOT NULL DEFAULT '',
+          last_synced_at TIMESTAMPTZ,
+          last_sync_error TEXT,
+          imported_count INTEGER NOT NULL DEFAULT 0,
+          exported_count INTEGER NOT NULL DEFAULT 0,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `;
+
+      await sql`
+        CREATE TABLE IF NOT EXISTS google_oauth_pending_states (
+          state TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          nonce_hash TEXT NOT NULL,
+          redirect_uri TEXT NOT NULL,
+          expires_at TIMESTAMPTZ NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `;
+      await sql`CREATE INDEX IF NOT EXISTS idx_gcal_pending_expires ON google_oauth_pending_states (expires_at)`;
+
+      await sql`
+        CREATE TABLE IF NOT EXISTS calendar_event_links (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          task_id TEXT NOT NULL,
+          google_calendar_id TEXT NOT NULL DEFAULT 'primary',
+          google_event_id TEXT NOT NULL,
+          origin TEXT NOT NULL DEFAULT 'planner',
+          etag TEXT,
+          sync_hash TEXT NOT NULL DEFAULT '',
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          UNIQUE (user_id, google_calendar_id, google_event_id),
+          UNIQUE (user_id, task_id)
+        )
+      `;
+      await sql`CREATE INDEX IF NOT EXISTS idx_calendar_links_user ON calendar_event_links (user_id)`;
     })().catch((err) => {
       globalForDb.__dwpSchemaPromise = undefined;
       throw err;

@@ -17,6 +17,21 @@ import {
   verifyFirebaseIdToken,
 } from './netlify/functions/lib/auth.ts';
 import { mapSettingsRow } from './netlify/functions/lib/db.ts';
+import {
+  buildClearGcalStateNonceCookieHeader,
+  buildGcalStateNonceSetCookieHeader,
+} from './netlify/functions/lib/googleCalendarCrypto.ts';
+import {
+  completeGoogleCalendarCallback,
+  disconnectGoogleCalendarForUser,
+  getGoogleCalendarPublicStatus,
+  pushTaskDeleteToGoogleCalendar,
+  pushTaskUpsertToGoogleCalendar,
+  renderGoogleOAuthCallbackHtml,
+  startGoogleCalendarConnect,
+  syncGoogleCalendarForUser,
+  type CalendarStoreAdapter,
+} from './netlify/functions/lib/googleCalendarService.ts';
 import type { AuthUser } from './src/types/auth.ts';
 import type {
   Category,
@@ -178,15 +193,304 @@ function initLocalSqlite(): DatabaseSync {
   if (!colNames.has('recurrence_spawned')) {
     db.exec(`ALTER TABLE tasks ADD COLUMN recurrence_spawned INTEGER NOT NULL DEFAULT 0`);
   }
+  if (!colNames.has('google_event_id')) {
+    db.exec(`ALTER TABLE tasks ADD COLUMN google_event_id TEXT`);
+  }
 
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_tasks_user_id ON tasks (user_id);
     CREATE INDEX IF NOT EXISTS idx_tasks_user_due ON tasks (user_id, due_date, due_time);
     CREATE INDEX IF NOT EXISTS idx_tasks_user_status ON tasks (user_id, status);
     CREATE INDEX IF NOT EXISTS idx_tasks_user_updated ON tasks (user_id, updated_at);
+    CREATE INDEX IF NOT EXISTS idx_tasks_user_google_event ON tasks (user_id, google_event_id);
+
+    CREATE TABLE IF NOT EXISTS google_calendar_connections (
+      user_id TEXT PRIMARY KEY,
+      provider TEXT NOT NULL DEFAULT 'google',
+      connected_email TEXT NOT NULL DEFAULT '',
+      calendar_id TEXT NOT NULL DEFAULT 'primary',
+      encrypted_refresh_token TEXT NOT NULL,
+      encrypted_access_token TEXT,
+      token_expires_at TEXT,
+      scope TEXT NOT NULL DEFAULT '',
+      last_synced_at TEXT,
+      last_sync_error TEXT,
+      imported_count INTEGER NOT NULL DEFAULT 0,
+      exported_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS google_oauth_pending_states (
+      state TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      nonce_hash TEXT NOT NULL,
+      redirect_uri TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_gcal_pending_expires ON google_oauth_pending_states (expires_at);
+
+    CREATE TABLE IF NOT EXISTS calendar_event_links (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      google_calendar_id TEXT NOT NULL DEFAULT 'primary',
+      google_event_id TEXT NOT NULL,
+      origin TEXT NOT NULL DEFAULT 'planner',
+      etag TEXT,
+      sync_hash TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL,
+      UNIQUE (user_id, google_calendar_id, google_event_id),
+      UNIQUE (user_id, task_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_calendar_links_user ON calendar_event_links (user_id);
   `);
 
   return db;
+}
+
+function createSqliteCalendarStoreAdapter(db: DatabaseSync): CalendarStoreAdapter {
+  return {
+    async createPendingState(entry) {
+      const nowIso = new Date().toISOString();
+      db.prepare(`DELETE FROM google_oauth_pending_states WHERE expires_at <= ?`).run(nowIso);
+      db.prepare(
+        `INSERT INTO google_oauth_pending_states (state, user_id, nonce_hash, redirect_uri, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).run(entry.state, entry.userId, entry.nonceHash, entry.redirectUri, entry.expiresAt, nowIso);
+    },
+
+    async consumePendingState(state) {
+      const row = db
+        .prepare(
+          `SELECT state, user_id, nonce_hash, redirect_uri, expires_at
+           FROM google_oauth_pending_states WHERE state = ? LIMIT 1`
+        )
+        .get(state) as Record<string, unknown> | undefined;
+      if (!row) return null;
+      db.prepare(`DELETE FROM google_oauth_pending_states WHERE state = ?`).run(state);
+      return {
+        state: String(row.state),
+        userId: String(row.user_id),
+        nonceHash: String(row.nonce_hash),
+        redirectUri: String(row.redirect_uri),
+        expiresAt: String(row.expires_at),
+      };
+    },
+
+    async getConnection(userId) {
+      const row = db
+        .prepare(`SELECT * FROM google_calendar_connections WHERE user_id = ? LIMIT 1`)
+        .get(userId) as Record<string, unknown> | undefined;
+      if (!row) return null;
+      return {
+        userId: String(row.user_id),
+        provider: 'google',
+        connectedEmail: String(row.connected_email ?? ''),
+        calendarId: String(row.calendar_id ?? 'primary'),
+        encryptedRefreshToken: String(row.encrypted_refresh_token ?? ''),
+        encryptedAccessToken: row.encrypted_access_token ? String(row.encrypted_access_token) : null,
+        tokenExpiresAt: row.token_expires_at ? String(row.token_expires_at) : null,
+        scope: String(row.scope ?? ''),
+        lastSyncedAt: row.last_synced_at ? String(row.last_synced_at) : null,
+        lastSyncError: row.last_sync_error ? String(row.last_sync_error) : null,
+        importedCount: Number(row.imported_count ?? 0),
+        exportedCount: Number(row.exported_count ?? 0),
+      };
+    },
+
+    async upsertConnection(conn) {
+      const nowIso = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO google_calendar_connections (
+          user_id, provider, connected_email, calendar_id, encrypted_refresh_token, encrypted_access_token, token_expires_at, scope, last_synced_at, last_sync_error, imported_count, exported_count, created_at, updated_at
+        ) VALUES (?, 'google', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (user_id) DO UPDATE SET
+          connected_email = excluded.connected_email,
+          calendar_id = excluded.calendar_id,
+          encrypted_refresh_token = excluded.encrypted_refresh_token,
+          encrypted_access_token = excluded.encrypted_access_token,
+          token_expires_at = excluded.token_expires_at,
+          scope = excluded.scope,
+          last_sync_error = excluded.last_sync_error,
+          updated_at = excluded.updated_at`
+      ).run(
+        conn.userId,
+        conn.connectedEmail,
+        conn.calendarId,
+        conn.encryptedRefreshToken,
+        conn.encryptedAccessToken,
+        conn.tokenExpiresAt,
+        conn.scope,
+        conn.lastSyncedAt,
+        conn.lastSyncError,
+        conn.importedCount,
+        conn.exportedCount,
+        nowIso,
+        nowIso
+      );
+    },
+
+    async updateAccessToken(userId, encryptedAccessToken, tokenExpiresAt) {
+      db.prepare(
+        `UPDATE google_calendar_connections SET encrypted_access_token = ?, token_expires_at = ?, updated_at = ? WHERE user_id = ?`
+      ).run(encryptedAccessToken, tokenExpiresAt, new Date().toISOString(), userId);
+    },
+
+    async updateSyncOutcome(userId, patch) {
+      const existing = await this.getConnection(userId);
+      if (!existing) return;
+      db.prepare(
+        `UPDATE google_calendar_connections
+         SET last_synced_at = ?, last_sync_error = ?, imported_count = ?, exported_count = ?, updated_at = ?
+         WHERE user_id = ?`
+      ).run(
+        'lastSyncedAt' in patch ? (patch.lastSyncedAt ?? null) : existing.lastSyncedAt,
+        'lastSyncError' in patch ? (patch.lastSyncError ?? null) : existing.lastSyncError,
+        patch.importedCount ?? existing.importedCount,
+        patch.exportedCount ?? existing.exportedCount,
+        new Date().toISOString(),
+        userId
+      );
+    },
+
+    async deleteConnection(userId) {
+      db.prepare(`UPDATE tasks SET google_event_id = NULL WHERE user_id = ? AND google_event_id IS NOT NULL`).run(userId);
+      db.prepare(`DELETE FROM calendar_event_links WHERE user_id = ?`).run(userId);
+      db.prepare(`DELETE FROM google_calendar_connections WHERE user_id = ?`).run(userId);
+    },
+
+    async listLinks(userId) {
+      const rows = db
+        .prepare(`SELECT * FROM calendar_event_links WHERE user_id = ?`)
+        .all(userId) as Array<Record<string, unknown>>;
+      return rows.map((row) => ({
+        id: String(row.id),
+        userId: String(row.user_id),
+        taskId: String(row.task_id),
+        googleCalendarId: String(row.google_calendar_id ?? 'primary'),
+        googleEventId: String(row.google_event_id),
+        origin: row.origin === 'google' ? 'google' : 'planner',
+        etag: row.etag ? String(row.etag) : null,
+        syncHash: String(row.sync_hash ?? ''),
+      }));
+    },
+
+    async getLinkByTaskId(userId, taskId) {
+      const row = db
+        .prepare(`SELECT * FROM calendar_event_links WHERE user_id = ? AND task_id = ? LIMIT 1`)
+        .get(userId, taskId) as Record<string, unknown> | undefined;
+      if (!row) return null;
+      return {
+        id: String(row.id),
+        userId: String(row.user_id),
+        taskId: String(row.task_id),
+        googleCalendarId: String(row.google_calendar_id ?? 'primary'),
+        googleEventId: String(row.google_event_id),
+        origin: row.origin === 'google' ? 'google' : 'planner',
+        etag: row.etag ? String(row.etag) : null,
+        syncHash: String(row.sync_hash ?? ''),
+      };
+    },
+
+    async upsertLink(link) {
+      const nowIso = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO calendar_event_links (
+          id, user_id, task_id, google_calendar_id, google_event_id, origin, etag, sync_hash, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (user_id, task_id) DO UPDATE SET
+          google_calendar_id = excluded.google_calendar_id,
+          google_event_id = excluded.google_event_id,
+          origin = excluded.origin,
+          etag = excluded.etag,
+          sync_hash = excluded.sync_hash,
+          updated_at = excluded.updated_at`
+      ).run(
+        link.id,
+        link.userId,
+        link.taskId,
+        link.googleCalendarId,
+        link.googleEventId,
+        link.origin,
+        link.etag,
+        link.syncHash,
+        nowIso
+      );
+    },
+
+    async deleteLinkById(userId, id) {
+      db.prepare(`DELETE FROM calendar_event_links WHERE id = ? AND user_id = ?`).run(id, userId);
+    },
+
+    async deleteLinkByTaskId(userId, taskId) {
+      db.prepare(`DELETE FROM calendar_event_links WHERE task_id = ? AND user_id = ?`).run(taskId, userId);
+    },
+
+    async listUserTasks(userId) {
+      const rows = db
+        .prepare(`SELECT * FROM tasks WHERE user_id = ?`)
+        .all(userId) as Array<Record<string, unknown>>;
+      return rows.map((row) => mapSqliteRow(row));
+    },
+
+    async insertImportedTask(userId, patch) {
+      const id = crypto.randomUUID();
+      const nowIso = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO tasks (
+          id, user_id, title, notes, due_date, due_time, reminder_time, repeat_rule, is_focus, recurrence_spawned, priority, category, label, duration_minutes, status, subtasks, google_event_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, NULL, 'none', 0, 0, 'None', 'Inbox', NULL, ?, 'todo', '[]', ?, ?, ?)`
+      ).run(
+        id,
+        userId,
+        patch.title.slice(0, 300),
+        patch.notes.slice(0, 4000),
+        patch.dueDate,
+        patch.dueTime,
+        patch.durationMinutes,
+        patch.googleEventId,
+        nowIso,
+        nowIso
+      );
+      const created = db
+        .prepare(`SELECT * FROM tasks WHERE id = ? AND user_id = ?`)
+        .get(id, userId) as Record<string, unknown>;
+      return mapSqliteRow(created);
+    },
+
+    async updateTaskFromCalendar(userId, taskId, patch) {
+      db.prepare(
+        `UPDATE tasks
+         SET title = ?, notes = ?, due_date = ?, due_time = ?, duration_minutes = ?, google_event_id = ?, updated_at = ?
+         WHERE id = ? AND user_id = ?`
+      ).run(
+        patch.title.slice(0, 300),
+        patch.notes.slice(0, 4000),
+        patch.dueDate,
+        patch.dueTime,
+        patch.durationMinutes,
+        patch.googleEventId,
+        new Date().toISOString(),
+        taskId,
+        userId
+      );
+    },
+
+    async setTaskGoogleEventId(userId, taskId, googleEventId) {
+      db.prepare(`UPDATE tasks SET google_event_id = ? WHERE id = ? AND user_id = ?`).run(
+        googleEventId,
+        taskId,
+        userId
+      );
+    },
+
+    async deleteTaskById(userId, taskId) {
+      db.prepare(`DELETE FROM reminder_states WHERE task_id = ? AND user_id = ?`).run(taskId, userId);
+      db.prepare(`DELETE FROM tasks WHERE id = ? AND user_id = ?`).run(taskId, userId);
+    },
+  };
 }
 
 function mapSqliteRow(row: Record<string, unknown>): Task {
@@ -380,11 +684,13 @@ async function startServer() {
       { default: tasksHandler },
       { default: settingsHandler },
       { default: remindersHandler },
+      { default: googleCalendarHandler },
     ] = await Promise.all([
       import('./netlify/functions/auth.mts'),
       import('./netlify/functions/tasks.mts'),
       import('./netlify/functions/settings.mts'),
       import('./netlify/functions/reminders.mts'),
+      import('./netlify/functions/google-calendar.mts'),
     ]);
 
     app.all(
@@ -419,6 +725,22 @@ async function startServer() {
       express.raw({ type: '*/*', limit: '256kb' }),
       async (req, res) => {
         const webRes = await remindersHandler(toWebRequest(req));
+        await sendWebResponse(webRes, res);
+      }
+    );
+
+    app.all(
+      [
+        '/api/calendar/google/connect',
+        '/api/calendar/google/callback',
+        '/api/calendar/google/callback/',
+        '/api/calendar/google/status',
+        '/api/calendar/google/sync',
+        '/api/calendar/google/disconnect',
+      ],
+      express.raw({ type: '*/*', limit: '256kb' }),
+      async (req, res) => {
+        const webRes = await googleCalendarHandler(toWebRequest(req));
         await sendWebResponse(webRes, res);
       }
     );
@@ -1042,7 +1364,125 @@ async function startServer() {
         });
       });
 
-      app.post('/api/tasks', express.json({ limit: '1mb' }), (req, res) => {
+      const sqliteCalendarStore = createSqliteCalendarStoreAdapter(db);
+
+      const resolveSqliteCalendarUser = async (req: express.Request) => {
+        const session = resolveSqliteSession(req, db);
+        if (session.user) return session;
+        const { token, source } = extractAuthCredentials(session.webReq);
+        if (source === 'bearer' && token && token.split('.').length === 3) {
+          try {
+            const identity = await verifyFirebaseIdToken(token);
+            const row = db
+              .prepare(`SELECT id, email, display_name, auth_provider FROM users WHERE id = ? OR google_sub = ? LIMIT 1`)
+              .get(identity.sub, identity.sub) as Record<string, unknown> | undefined;
+            if (row) {
+              return { ...session, user: mapUserRow(row), credentialSource: 'bearer' as const };
+            }
+            return {
+              ...session,
+              user: {
+                id: identity.sub,
+                email: identity.email,
+                displayName: identity.name,
+                authProvider: identity.provider,
+              },
+              credentialSource: 'bearer' as const,
+            };
+          } catch {
+            return session;
+          }
+        }
+        return session;
+      };
+
+      app.get(
+        ['/api/calendar/google/callback', '/api/calendar/google/callback/'],
+        async (req, res) => {
+          const webReq = toWebRequest(req);
+          const outcome = await completeGoogleCalendarCallback(sqliteCalendarStore, webReq);
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('Set-Cookie', buildClearGcalStateNonceCookieHeader(webReq));
+          res
+            .status(outcome.status)
+            .type('text/html')
+            .send(renderGoogleOAuthCallbackHtml(outcome.success, outcome.message));
+        }
+      );
+
+      app.get('/api/calendar/google/status', async (req, res) => {
+        res.setHeader('Cache-Control', 'no-store');
+        const { user } = await resolveSqliteCalendarUser(req);
+        if (!user) {
+          res.status(401).json({ error: 'Please sign in to access Google Calendar.' });
+          return;
+        }
+        const status = await getGoogleCalendarPublicStatus(sqliteCalendarStore, user.id);
+        res.json(status);
+      });
+
+      app.get('/api/calendar/google/connect', async (req, res) => {
+        res.setHeader('Cache-Control', 'no-store');
+        const { user, webReq } = await resolveSqliteCalendarUser(req);
+        if (!user) {
+          res.status(401).json({ error: 'Please sign in to connect Google Calendar.' });
+          return;
+        }
+        const wantsJson =
+          req.query.mode === 'json' ||
+          (req.headers.accept || '').includes('application/json');
+        try {
+          const started = await startGoogleCalendarConnect(sqliteCalendarStore, user.id, webReq);
+          res.setHeader('Set-Cookie', buildGcalStateNonceSetCookieHeader(started.nonce, webReq));
+          if (wantsJson) {
+            res.json({ url: started.url, redirectUri: started.redirectUri });
+          } else {
+            res.redirect(302, started.url);
+          }
+        } catch (err) {
+          const message =
+            err instanceof Error ? err.message : 'Google Calendar OAuth is not configured.';
+          res.status(400).json({ error: message });
+        }
+      });
+
+      app.post('/api/calendar/google/sync', async (req, res) => {
+        res.setHeader('Cache-Control', 'no-store');
+        const { user, credentialSource, webReq } = await resolveSqliteCalendarUser(req);
+        if (!user) {
+          res.status(401).json({ error: 'Please sign in to sync Google Calendar.' });
+          return;
+        }
+        if (!isMutationCsrfSafe(webReq, credentialSource)) {
+          res.status(403).json({ error: 'Invalid request origin.' });
+          return;
+        }
+        try {
+          const result = await syncGoogleCalendarForUser(sqliteCalendarStore, user.id);
+          res.json(result);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : 'Google Calendar sync failed.';
+          const status = await getGoogleCalendarPublicStatus(sqliteCalendarStore, user.id);
+          res.status(400).json({ error: message, status });
+        }
+      });
+
+      app.post('/api/calendar/google/disconnect', async (req, res) => {
+        res.setHeader('Cache-Control', 'no-store');
+        const { user, credentialSource, webReq } = await resolveSqliteCalendarUser(req);
+        if (!user) {
+          res.status(401).json({ error: 'Please sign in to disconnect Google Calendar.' });
+          return;
+        }
+        if (!isMutationCsrfSafe(webReq, credentialSource)) {
+          res.status(403).json({ error: 'Invalid request origin.' });
+          return;
+        }
+        const status = await disconnectGoogleCalendarForUser(sqliteCalendarStore, user.id);
+        res.json(status);
+      });
+
+      app.post('/api/tasks', express.json({ limit: '1mb' }), async (req, res) => {
         const { user, credentialSource, webReq } = resolveSqliteSession(req, db);
         if (!user) {
           res.status(401).json({ error: 'Please sign in to create tasks.' });
@@ -1131,17 +1571,19 @@ async function startServer() {
         const created = db
           .prepare(`SELECT * FROM tasks WHERE id = ? AND user_id = ?`)
           .get(id, user.id) as Record<string, unknown>;
+        const createdTask = mapSqliteRow(created);
+        await pushTaskUpsertToGoogleCalendar(sqliteCalendarStore, user.id, createdTask);
         const clientDate =
           typeof req.query.clientDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.clientDate)
             ? req.query.clientDate
             : new Date().toISOString().slice(0, 10);
         res.status(201).json({
-          task: mapSqliteRow(created),
+          task: createdTask,
           counts: getSqliteSidebarCounts(user.id, clientDate),
         });
       });
 
-      const handleUpdateTask = (req: express.Request, res: express.Response) => {
+      const handleUpdateTask = async (req: express.Request, res: express.Response) => {
         const { user, credentialSource, webReq } = resolveSqliteSession(req, db);
         if (!user) {
           res.status(401).json({ error: 'Please sign in to update tasks.' });
@@ -1309,12 +1751,17 @@ async function startServer() {
         const updated = db
           .prepare(`SELECT * FROM tasks WHERE id = ? AND user_id = ?`)
           .get(taskId, user.id) as Record<string, unknown>;
+        const updatedTask = mapSqliteRow(updated);
+        await pushTaskUpsertToGoogleCalendar(sqliteCalendarStore, user.id, updatedTask);
+        if (createdRecurringTask) {
+          await pushTaskUpsertToGoogleCalendar(sqliteCalendarStore, user.id, createdRecurringTask);
+        }
         const countsDate =
           clientDate && /^\d{4}-\d{2}-\d{2}$/.test(clientDate)
             ? clientDate
             : new Date().toISOString().slice(0, 10);
         res.json({
-          task: mapSqliteRow(updated),
+          task: updatedTask,
           createdRecurringTask,
           counts: getSqliteSidebarCounts(user.id, countsDate),
         });
@@ -1323,7 +1770,7 @@ async function startServer() {
       app.patch('/api/tasks/:id', express.json({ limit: '1mb' }), handleUpdateTask);
       app.put('/api/tasks/:id', express.json({ limit: '1mb' }), handleUpdateTask);
 
-      app.delete('/api/tasks/:id', (req, res) => {
+      app.delete('/api/tasks/:id', async (req, res) => {
         const { user, credentialSource, webReq } = resolveSqliteSession(req, db);
         if (!user) {
           res.status(401).json({ error: 'Please sign in to delete tasks.' });
@@ -1343,6 +1790,7 @@ async function startServer() {
           return;
         }
 
+        await pushTaskDeleteToGoogleCalendar(sqliteCalendarStore, user.id, taskId);
         db.prepare(`DELETE FROM tasks WHERE id = ? AND user_id = ?`).run(taskId, user.id);
         db.prepare(`DELETE FROM reminder_states WHERE task_id = ? AND user_id = ?`).run(
           taskId,
